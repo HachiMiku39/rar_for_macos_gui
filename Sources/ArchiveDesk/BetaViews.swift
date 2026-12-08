@@ -30,7 +30,7 @@ struct BatchQueueView: View {
                         }
                     }
                 }
-            }.frame(minHeight: 210)
+            }
             Picker(language.text("Existing files"), selection: $model.extractionPolicy) {
                 ForEach(ExtractionPolicy.allCases, id: \.self) { Text(language.text($0.rawValue)).tag($0) }
             }.disabled(model.queueRunning)
@@ -48,7 +48,7 @@ struct BatchQueueView: View {
                 if model.queueRunning { Button(language.text("Cancel entire queue")) { model.cancelCurrentTask() } }
                 else { Button(language.text("Start queue…")) { model.startBatch(secret: secret, encoding: encoding); secret = "" }.disabled(model.queue.isEmpty) }
             }
-        }.padding(20).frame(width: 690, height: 530)
+        }.padding(20)
     }
 }
 
@@ -144,7 +144,7 @@ struct ChecksumView: View {
                         }
                     }
                 }
-            }.frame(minHeight: 210)
+            }
             if model.rows.count == 1, let row = model.rows.first, !row.digest.isEmpty {
                 TextField(language.text("Paste expected checksum"), text: $expected).textFieldStyle(.roundedBorder)
                 if !expected.isEmpty {
@@ -161,6 +161,6 @@ struct ChecksumView: View {
                 if model.busy { Button(language.text("Cancel")) { model.cancel() } }
                 Button(language.text("Close")) { model.cancel(); dismiss() }
             }
-        }.padding(20).frame(width: 720, height: 540).onDisappear { model.cancel() }
+        }.padding(20).onDisappear { model.cancel() }
     }
 }

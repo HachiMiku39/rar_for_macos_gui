@@ -8,175 +8,377 @@ import ArchiveCore
 struct ContentView: View {
     @EnvironmentObject var model: Model
     @EnvironmentObject var language: AppLanguage
+    @Environment(\.colorScheme) private var colorScheme
     @State private var showLog = false
+    @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    @State private var wideColumnVisibility: NavigationSplitViewVisibility = .all
+    @State private var windowSize = CGSize(width: 1080, height: 740)
+    private var compactWindow: Bool { windowSize.width < 920 }
+
     private var splitView: some View {
-        NavigationSplitView {
-            sidebar.disabled(model.busy).navigationSplitViewColumnWidth(min: 180, ideal: 210)
+        NavigationSplitView(columnVisibility: $columnVisibility) {
+            sidebar.disabled(model.busy).navigationSplitViewColumnWidth(min: 170, ideal: 228, max: 300)
         } detail: {
-            VStack(spacing: 0) {
-                HStack {
-                    Image(systemName: "folder").foregroundStyle(.tint)
-                    Text(model.archive?.path ?? "ArchiveDesk").lineLimit(1).truncationMode(.middle).textSelection(.enabled)
-                    Spacer()
-                    if model.usesMikuTheme { MikuThemeBadge() }
-                    Text(language.text("{0} items", String(model.entries.count))).foregroundStyle(.secondary)
-                }.padding(12)
-                if model.archive != nil { navigationBar }
-                if model.archive != nil && !model.editRefusal.isEmpty {
-                    Text(language.text(model.editRefusal)).font(.caption).foregroundStyle(.secondary).padding(.horizontal, 14)
-                }
-                if let kind = model.packageKind {
-                    HStack {
-                        Label(language.text(kind.rawValue), systemImage: kind == .ipa ? "iphone" : "apps.iphone")
-                        Text(language.text("Read-only package · Extraction does not remove protection")).font(.caption).foregroundStyle(.secondary)
-                        Spacer()
-                        Button(language.text(model.inspecting ? "Inspection in progress…" : "Inspect Package")) { model.inspectPackage() }.disabled(model.busy)
-                    }.padding(.horizontal, 14).padding(.bottom, 8)
-                    if kind != .ipa && kind != .apk {
-                        Text(language.text("Package structure does not match IPA or APK. It can still be browsed as an archive.")).font(.caption).foregroundStyle(.orange).padding(.horizontal, 14)
-                    }
-                }
-                if model.archive == nil {
-                    ContentUnavailableView {
-                        Label(language.text("Archives, neatly organized"), systemImage: "archivebox")
-                    } description: {
-                        Text(language.text("Built-in extraction for RAR, ZIP, 7z, TAR, ISO and more.\nDrop files or folders to create RAR5, ZIP or 7z."))
-                    } actions: {
-                        Button(language.text("Open Archive…")) { model.chooseArchive() }.buttonStyle(.borderedProminent)
-                        SettingsLink { Text(language.text("Engines & Settings")) }
-                    }.frame(maxHeight: .infinity)
-                } else {
-                    entryTable
-                    if model.visible.count < model.visibleTotal {
-                        Button(language.text("Show more items ({0} of {1})", String(model.visible.count), String(model.visibleTotal))) { model.showMoreRows() }.padding(6)
-                    }
-                }
-                Divider()
-                HStack {
-                    SecureField(language.text("Archive password (this session only)"), text: $model.password).frame(maxWidth: 280)
-                    Button(language.text("Reload")) { model.browse() }.disabled(model.archive == nil)
-                    Button(language.text("Clear Password")) { model.password = "" }
-                    if let archive = model.archive, ["zip", "zipx", "z01"].contains(archive.pathExtension.lowercased()) {
-                        Picker(language.text("ZIP filename encoding"), selection: $model.zipEncoding) {
-                            ForEach(ZIPNameEncoding.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                        }.frame(maxWidth: 235).onChange(of: model.zipEncoding) { _, _ in model.browse() }
-                        if let detected = model.detectedZIPEncoding {
-                            Text("Auto → " + detected.rawValue).font(.caption).foregroundStyle(.secondary)
-                                .help(language.text("Detected encoding; choose another if the text looks incorrect."))
-                        }
-                    }
-                    Spacer()
-                    Toggle(language.text("Task Log"), isOn: $showLog).toggleStyle(.checkbox)
-                }.padding(10).archiveGlass().padding(.horizontal, 10).disabled(model.busy)
-                if showLog {
-                    HSplitView {
-                        logPane(language.text("Standard output · stdout"), text: model.stdout)
-                        logPane(language.text("Error output · stderr"), text: model.stderr)
-                    }.frame(height: 170)
-                }
-                if model.busy { TaskMetricsView() }
-                statusBar
+            GeometryReader { geometry in
+                detail(in: geometry.size)
             }
         }
     }
+
+    private func detail(in size: CGSize) -> some View {
+        VStack(spacing: 0) {
+            if let archive = model.archive { navigationBar(for: archive) }
+            if model.archive != nil && !model.editRefusal.isEmpty {
+                Text(language.text(model.editRefusal)).font(.caption).foregroundStyle(.secondary).padding(.horizontal, 14)
+            }
+            if let kind = model.packageKind {
+                HStack {
+                    Label(language.text(kind.rawValue), systemImage: kind == .ipa ? "iphone" : "apps.iphone")
+                    Text(language.text("Read-only package · Extraction does not remove protection")).font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Button(language.text(model.inspecting ? "Inspection in progress…" : "Inspect Package")) { model.inspectPackage() }.disabled(model.busy)
+                }.padding(.horizontal, 14).padding(.bottom, 8)
+                if kind != .ipa && kind != .apk {
+                    Text(language.text("Package structure does not match IPA or APK. It can still be browsed as an archive.")).font(.caption).foregroundStyle(.orange).padding(.horizontal, 14)
+                }
+            }
+            if model.archive == nil {
+                welcome(compact: size.width < 640 || size.height < 560)
+            } else {
+                entryTable(width: size.width)
+                if model.visible.count < model.visibleTotal {
+                    Button(language.text("Show more items ({0} of {1})", String(model.visible.count), String(model.visibleTotal))) { model.showMoreRows() }.padding(6)
+                }
+            }
+            if let archive = model.archive {
+                HStack(spacing: 10) {
+                    passwordControls
+                    if ["zip", "zipx", "z01"].contains(archive.pathExtension.lowercased()) {
+                        Divider().frame(height: 18)
+                        if size.width < 740 {
+                            Menu {
+                                encodingPicker
+                                if let detected = model.detectedZIPEncoding { Text("Auto → " + detected.rawValue) }
+                            } label: {
+                                Label(language.text("ZIP filename encoding"), systemImage: "character.book.closed")
+                            }
+                            .labelStyle(.iconOnly)
+                            .help(language.text("ZIP filename encoding"))
+                        } else {
+                            encodingPicker.frame(maxWidth: 245)
+                            if let detected = model.detectedZIPEncoding {
+                                Text("Auto → " + detected.rawValue).font(.caption).foregroundStyle(.secondary)
+                                    .help(language.text("Detected encoding; choose another if the text looks incorrect."))
+                            }
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+                .controlSize(.small)
+                .padding(10)
+                .archiveGlass(cornerRadius: 16)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 8)
+                .disabled(model.busy)
+            }
+            if showLog {
+                HSplitView {
+                    logPane(language.text("Standard output · stdout"), text: model.stdout)
+                    logPane(language.text("Error output · stderr"), text: model.stderr)
+                }.frame(height: min(170, size.height * 0.22))
+            }
+            if model.busy { TaskMetricsView() }
+            statusBar
+        }
+    }
+
+    @ViewBuilder private var passwordControls: some View {
+        Image(systemName: "key.fill").foregroundStyle(.secondary).accessibilityHidden(true)
+        SecureField(language.text("Archive password (this session only)"), text: $model.password)
+            .textFieldStyle(.plain)
+            .padding(.horizontal, 9).padding(.vertical, 6)
+            .background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .frame(maxWidth: 300)
+        Button { model.browse() } label: { Label(language.text("Reload"), systemImage: "arrow.clockwise") }
+            .labelStyle(.iconOnly)
+            .help(language.text("Reload"))
+        Button(language.text("Clear Password")) { model.password = "" }.foregroundStyle(.secondary)
+    }
+
+    private var encodingPicker: some View {
+        Picker(language.text("ZIP filename encoding"), selection: Binding(
+            get: { model.zipEncoding },
+            set: { encoding in
+                guard model.zipEncoding != encoding else { return }
+                model.zipEncoding = encoding
+                model.browse()
+            }
+        )) {
+            ForEach(ZIPNameEncoding.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+        }
+    }
+
+    private var archiveInfoButton: some View {
+        Button { model.archiveInfo() } label: { Label(language.text("Archive Information"), systemImage: "info.circle") }
+            .disabled(model.archive == nil || model.busy)
+    }
+
+    private var appearanceMenu: some View {
+        Menu {
+            Picker(language.text("Appearance"), selection: $model.appearance) {
+                Text(language.text("System Default")).tag("system")
+                Text(language.text("Light")).tag("light")
+                Text(language.text("Dark")).tag("dark")
+            }
+            Divider()
+            ArchiveThemePicker()
+        } label: { Label(language.text("Appearance"), systemImage: "circle.lefthalf.filled") }
+    }
+
     var body: some View {
         splitView.navigationTitle(model.archive?.lastPathComponent ?? "ArchiveDesk")
         .searchable(text: $model.filter, prompt: language.text("Filter paths"))
         .toolbar {
-            ToolbarItemGroup {
-                Button { model.chooseArchive() } label: { Label(language.text("Open"), systemImage: "folder") }
-                Button { model.chooseInputs() } label: { Label(language.text("Create"), systemImage: "plus.square") }
-                Button { model.extract(selected: false) } label: { Label(language.text("Extract All"), systemImage: "tray.and.arrow.down") }.disabled(model.entries.isEmpty)
-                Button { model.extract(selected: true) } label: { Label(language.text("Extract Selected"), systemImage: "checklist") }.disabled(model.selection.isEmpty)
-                Button { model.test() } label: { Label(language.text("Test"), systemImage: "checkmark.shield") }.disabled(model.archive == nil)
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button { model.chooseArchive() } label: {
+                    Label(language.text("Open"), systemImage: "folder.badge.plus")
+                }
+                .help(language.text("Open Archive…"))
+                Button { model.chooseInputs() } label: {
+                    Label { Text(language.text("Create")) } icon: { ArchiveBoxIcon.sealed.frame(width: 18, height: 18) }
+                }
+                .help(language.text("Create Archive"))
+                Button { model.extract(selected: false) } label: {
+                    Label { Text(language.text("Extract All")) } icon: { ArchiveBoxIcon.open.frame(width: 18, height: 18) }
+                }
+                .disabled(model.entries.isEmpty)
+                .help(language.text("Extract All"))
                 Menu {
-                    Button(language.text("Add to Archive…")) { model.addToArchive() }
-                    Button(language.text("Delete from Archive…")) { model.deleteFromArchive() }.disabled(model.selection.isEmpty)
-                    Button(language.text("Rename in Archive…")) { model.renameInArchive() }.disabled(model.selectedEntry == nil || model.selectedEntry?.isDirectory == true)
-                } label: { Label(language.text("Edit Archive"), systemImage: "square.and.pencil") }.disabled(!model.canEdit)
-                Menu {
-                    Button(language.text("Add 3% Recovery Record…")) { model.recovery("rr3p") }
-                    Button(language.text("Create 10% Recovery Volumes…")) { model.recovery("rv10p") }
-                } label: { Label(language.text("Recovery Data"), systemImage: "cross.case") }.disabled(model.archive?.pathExtension.lowercased() != "rar")
+                    Button(language.text("Extract Selected")) { model.extract(selected: true) }
+                        .disabled(model.selection.isEmpty)
+                    Button(language.text("Test")) { model.test() }
+                        .disabled(model.archive == nil)
+                    Divider()
+                    Menu {
+                        Button(language.text("Add to Archive…")) { model.addToArchive() }
+                        Button(language.text("Delete from Archive…")) { model.deleteFromArchive() }.disabled(model.selection.isEmpty)
+                        Button(language.text("Rename in Archive…")) { model.renameInArchive() }.disabled(model.selectedEntry == nil || model.selectedEntry?.isDirectory == true)
+                    } label: { Label(language.text("Edit Archive"), systemImage: "square.and.pencil") }
+                    .disabled(!model.canEdit)
+                    Menu {
+                        Button(language.text("Add 3% Recovery Record…")) { model.recovery("rr3p") }
+                        Button(language.text("Create 10% Recovery Volumes…")) { model.recovery("rv10p") }
+                    } label: { Label(language.text("Recovery Data"), systemImage: "cross.case") }
+                    .disabled(model.archive?.pathExtension.lowercased() != "rar")
+                } label: {
+                    Label(language.text("Archive Browser"), systemImage: "ellipsis.circle")
+                }
             }
-            ToolbarItem {
+            ToolbarItem(placement: .primaryAction) {
                 Menu {
                     Button(language.text("Batch extract…")) { model.chooseBatch() }.disabled(model.busy)
                     Button(language.text("Task queue")) { model.showQueue = true }
                     Button(language.text("Task progress")) { model.showTaskProgress() }.disabled(!model.hasTaskReport)
                     Button(language.text("File checksums")) { model.showChecksums = true }.disabled(model.busy)
+                    Divider()
                     Button(language.text("Preview")) { if let item = model.selectedEntry { model.preview(item) } }.disabled(model.busy || model.selectedEntry == nil)
                     Button(language.text("Quick Look")) { if let item = model.selectedEntry { model.quickLook(item) } }.disabled(model.busy || model.selectedEntry?.canOpenCopy != true)
-                } label: { Label(language.text("Tools"), systemImage: "wrench.and.screwdriver") }
-            }
-            ToolbarItem {
-                Button { model.archiveInfo() } label: { Label(language.text("Archive Information"), systemImage: "info.circle") }.disabled(model.archive == nil || model.busy)
-            }
-            ToolbarItem {
-                Menu {
-                    Picker(language.text("Appearance"), selection: $model.appearance) {
-                        Text(language.text("System Default")).tag("system")
-                        Text(language.text("Light")).tag("light")
-                        Text(language.text("Dark")).tag("dark")
+                    if compactWindow {
+                        Divider()
+                        archiveInfoButton
+                        appearanceMenu
                     }
-                    Divider()
-                    ArchiveThemePicker()
-                } label: { Label(language.text("Appearance"), systemImage: "circle.lefthalf.filled") }
+                } label: { Label(language.text("Tools"), systemImage: "slider.horizontal.3") }
+            }
+            if !compactWindow {
+                ToolbarItem(placement: .primaryAction) { archiveInfoButton }
+                ToolbarItem(placement: .primaryAction) { appearanceMenu }
             }
         }
         .dropDestination(for: URL.self) { urls, _ in guard !model.busy else { return false }; model.receive(urls); return true }
-        .sheet(isPresented: $model.showCreate) { CreateView().environmentObject(model) }
+        .sheet(isPresented: $model.showCreate) { CreateView().environmentObject(model).frame(width: sheetWidth(660), height: sheetHeight(600)) }
         .sheet(isPresented: $model.showExtraction) { ExtractionOptionsView().environmentObject(model).environmentObject(language) }
-        .sheet(isPresented: $model.showPackage) { PackageInspectionView().environmentObject(model).environmentObject(language) }
-        .sheet(isPresented: $model.showQueue) { BatchQueueView().environmentObject(model).environmentObject(language) }
-        .sheet(isPresented: $model.showChecksums) { ChecksumView().environmentObject(language) }
+        .sheet(isPresented: $model.showPackage) { PackageInspectionView().environmentObject(model).environmentObject(language).frame(width: sheetWidth(740), height: sheetHeight(640)) }
+        .sheet(isPresented: $model.showQueue) { BatchQueueView().environmentObject(model).environmentObject(language).frame(width: sheetWidth(690), height: sheetHeight(530)) }
+        .sheet(isPresented: $model.showChecksums) { ChecksumView().environmentObject(language).frame(width: sheetWidth(720), height: sheetHeight(540)) }
         .quickLookPreview($model.quickLookURL)
         .alert(language.text("Operation Unsuccessful"), isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) { Button(language.text("OK")) { model.error = nil } } message: { Text(language.text(model.error ?? "")) }
-        .frame(minWidth: 900, minHeight: 600)
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
+            let wasCompact = compactWindow
+            windowSize = size
+            if size.width < 920 && !wasCompact {
+                wideColumnVisibility = columnVisibility
+                columnVisibility = .detailOnly
+            } else if size.width >= 920 && wasCompact {
+                columnVisibility = wideColumnVisibility
+            }
+        }
+        .frame(minWidth: 640, minHeight: 440)
         .archiveTheme(miku: model.usesMikuTheme)
     }
-    private var navigationBar: some View {
-        HStack(spacing: 12) {
-            Button { model.goUp() } label: { Image(systemName: "chevron.up") }
-                .disabled(model.directory.isEmpty).help(language.text("Up One Level"))
-            Button { model.navigate("") } label: { Image(systemName: "house") }.help(language.text("Archive Root"))
-            Text(model.directory.isEmpty ? language.text("Archive Root") : model.directory)
-                .lineLimit(1).truncationMode(.middle).font(.callout)
-            Spacer()
-            Text(language.text("{0} items", String(model.visible.count))).font(.caption).foregroundStyle(.secondary)
-            Button(language.text("Open Selected Item")) { if let item = model.selectedEntry { model.activate(item) } }
-                .disabled(model.selectedEntry == nil || (model.selectedEntry?.category == "Archive"))
-        }.padding(10).archiveGlass().padding(.horizontal, 10).padding(.bottom, 8).disabled(model.busy)
+    private func sheetWidth(_ preferred: CGFloat) -> CGFloat { min(preferred, windowSize.width - 32) }
+    private func sheetHeight(_ preferred: CGFloat) -> CGFloat { min(preferred, windowSize.height - 24) }
+
+    private func welcome(compact: Bool) -> some View {
+        GeometryReader { area in
+            ScrollView {
+                welcomeCard(compact: compact)
+                    .frame(minHeight: area.size.height)
+            }
+        }
     }
+
+    private func welcomeCard(compact: Bool) -> some View {
+        let secondaryInk = Color(white: colorScheme == .dark ? 0.82 : 0.32)
+        return VStack(spacing: compact ? 16 : 26) {
+            ArchiveBrandMark(size: compact ? 56 : 88)
+            VStack(spacing: 9) {
+                Text("ArchiveDesk")
+                    .font(.system(size: compact ? 32 : 42, weight: .bold, design: .rounded))
+                    .tracking(-1.1)
+                Text(language.text("Open an archive, or drop files to create one"))
+                    .font(.title3)
+                    .foregroundStyle(secondaryInk)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack(spacing: 14) {
+                ArchiveWelcomeAction(title: language.text("Open Archive…"), formats: "ZIP · 7Z · RAR · TAR · ISO", icon: .open, primary: true, secondaryInk: secondaryInk, action: model.chooseArchive)
+                ArchiveWelcomeAction(title: language.text("Create Archive…"), formats: "ZIP · 7Z · RAR5 · TAR", icon: .sealed, primary: false, secondaryInk: secondaryInk, action: model.chooseInputs)
+            }
+            Label(language.text("History is cleared when ArchiveDesk quits."), systemImage: "lock.shield")
+                .font(.caption)
+                .foregroundStyle(secondaryInk)
+                .multilineTextAlignment(.center)
+        }
+        .padding(compact ? 20 : 40)
+        .frame(maxWidth: 700)
+        .archiveGlass(cornerRadius: 32)
+        .padding(compact ? 16 : 36)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func navigationBar(for archive: URL) -> some View {
+        HStack(spacing: 12) {
+            ArchiveBoxIcon.open
+                .frame(width: 25, height: 25)
+                .foregroundStyle(.white)
+                .frame(width: 42, height: 42)
+                .background(
+                    LinearGradient(colors: [Color(nsColor: .systemBlue), Color(nsColor: .systemIndigo)], startPoint: .topLeading, endPoint: .bottomTrailing),
+                    in: RoundedRectangle(cornerRadius: 13, style: .continuous)
+                )
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(model.directory.isEmpty ? language.text("Archive Root") : model.directory)
+                    .font(.headline).lineLimit(1).truncationMode(.middle)
+                Text(archive.path).font(.caption).foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle).textSelection(.enabled).help(archive.path)
+            }
+            Spacer(minLength: 8)
+            Text(language.text("{0} items", String(model.visibleTotal)))
+                .font(.caption.weight(.medium)).monospacedDigit().foregroundStyle(.secondary)
+                .padding(.horizontal, 9).padding(.vertical, 5)
+                .background(.quaternary.opacity(0.65), in: Capsule())
+            ControlGroup {
+                Button { model.goUp() } label: { Label(language.text("Up One Level"), systemImage: "chevron.up") }
+                    .disabled(model.directory.isEmpty).help(language.text("Up One Level"))
+                Button { model.navigate("") } label: { Label(language.text("Archive Root"), systemImage: "house") }
+                    .help(language.text("Archive Root"))
+            }
+            .labelStyle(.iconOnly)
+            .controlSize(.small)
+            Button(language.text("Open Selected Item")) { if let item = model.selectedEntry { model.activate(item) } }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(model.selectedEntry == nil || model.selectedEntry?.category == "Archive")
+        }
+        .padding(12)
+        .archiveGlass(cornerRadius: 20)
+        .padding(.horizontal, 16)
+        .padding(.top, 14)
+        .padding(.bottom, 8)
+        .disabled(model.busy)
+    }
+
     private var statusBar: some View {
-        HStack {
+        HStack(spacing: 9) {
+            Circle()
+                .fill(model.busy ? Color.orange : Color.secondary.opacity(0.55))
+                .frame(width: 6, height: 6)
+                .accessibilityHidden(true)
             Text(language.text(model.status)).font(.caption).lineLimit(2)
             if let task = model.engineTask, model.busy, task.state == .running {
                 Text(language.text(task.state.rawValue)).font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
+            Button { showLog.toggle() } label: {
+                Label(language.text("Task Log"), systemImage: showLog ? "terminal.fill" : "terminal")
+            }
+            .foregroundStyle(showLog ? Color.accentColor : Color.secondary)
+            .buttonStyle(.borderless)
             if model.hasTaskReport { Button(language.text("Task progress")) { model.showTaskProgress() } }
             if model.busy { Button(language.text("Cancel Task")) { model.cancelCurrentTask() } }
-        }.padding(10).background(.bar)
-    }
-    private var entryTable: some View {
-        Table(model.visible, selection: $model.selection) {
-            TableColumn(language.text("Name / Path")) { (item: ArchiveEntry) in
-                HStack(spacing: 9) {
-                    Image(systemName: item.symbol).symbolRenderingMode(.hierarchical)
-                        .foregroundStyle(item.isDirectory ? Color.accentColor : item.category == "Image" ? .pink : item.category == "Video" ? .purple : item.category == "Audio" ? .orange : .secondary)
-                        .frame(width: 22)
-                    Text(model.filter.isEmpty ? item.name : item.path).lineLimit(1)
-                }.help(item.category == "Archive" ? language.text("Opening nested archives is not supported yet.") : item.path)
-                    .onDrag { model.dragProvider(item) }
-            }.width(min: 220)
-            TableColumn(language.text("Kind")) { (item: ArchiveEntry) in
-                Text(item.isDirectory || item.suffix.isEmpty ? language.text(item.category) : item.suffix.uppercased() + " · " + language.text(item.category))
-                    .foregroundStyle(.secondary)
-            }.width(min: 105, ideal: 140)
-            TableColumn(language.text("Size"), value: \ArchiveEntry.size).width(90)
-            TableColumn(language.text("Modified"), value: \ArchiveEntry.modified).width(170)
         }
+        .controlSize(.small)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 9)
+        .background(.bar)
+        .overlay(alignment: .top) { Divider() }
+    }
+    private var nameColumn: some TableColumnContent<ArchiveEntry, Never> {
+        TableColumn(language.text("Name / Path")) { (item: ArchiveEntry) in
+            HStack(spacing: 10) {
+                let iconColor: Color = item.isDirectory ? .accentColor : item.category == "Image" ? .pink : item.category == "Video" ? .purple : item.category == "Audio" ? .orange : .secondary
+                Image(systemName: item.symbol)
+                    .symbolRenderingMode(.hierarchical)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(iconColor)
+                    .frame(width: 28, height: 28)
+                    .background(iconColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .accessibilityHidden(true)
+                Text(model.filter.isEmpty ? item.name : item.path)
+                    .fontWeight(item.isDirectory ? .semibold : .regular).lineLimit(1)
+            }.help(item.category == "Archive" ? language.text("Opening nested archives is not supported yet.") : item.path)
+                .onDrag { model.dragProvider(item) }
+        }.width(min: 150)
+    }
+
+    private var sizeColumn: some TableColumnContent<ArchiveEntry, Never> {
+        TableColumn(language.text("Size")) { (item: ArchiveEntry) in
+            if item.isDirectory {
+                Text("—").foregroundStyle(.tertiary)
+            } else {
+                Text(Int64(item.size).map { $0.formatted(.byteCount(style: .file).locale(language.locale)) } ?? item.size)
+                    .monospacedDigit().help(item.size)
+            }
+        }.width(90)
+    }
+
+    private func entryTable(width: CGFloat) -> some View {
+        Group {
+            if width < 610 {
+                Table(model.visible, selection: $model.selection) {
+                    nameColumn
+                    sizeColumn
+                }
+            } else {
+                Table(model.visible, selection: $model.selection) {
+                    nameColumn
+                    TableColumn(language.text("Kind")) { (item: ArchiveEntry) in
+                        Text(item.isDirectory || item.suffix.isEmpty ? language.text(item.category) : item.suffix.uppercased() + " · " + language.text(item.category))
+                            .foregroundStyle(.secondary)
+                    }.width(min: 105, ideal: 140)
+                    sizeColumn
+                    TableColumn(language.text("Modified")) { (item: ArchiveEntry) in
+                        Text(item.modified).monospacedDigit().lineLimit(1).foregroundStyle(.secondary).help(item.modified)
+                    }.width(152)
+                }
+            }
+        }
+        .tableStyle(.inset(alternatesRowBackgrounds: false))
+        .scrollContentBackground(.hidden)
+        .padding(.horizontal, 10)
         .contextMenu(forSelectionType: String.self) { ids in
             Button(language.text("Preview")) {
                 if let item = model.visible.first(where: { ids.contains($0.id) }) { model.preview(item) }
@@ -205,27 +407,68 @@ struct ContentView: View {
     }
     private var sidebar: some View {
         List {
-            Section(language.text("Workspace")) {
-                Label(language.text("Archive Browser"), systemImage: "archivebox")
-                Button(language.text("Create Archive")) { model.chooseInputs() }
-                SettingsLink { Label(language.text("Engine Settings"), systemImage: "gearshape") }
+            Section {
+                HStack(spacing: 11) {
+                    ArchiveBrandMark(size: 40)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("ArchiveDesk").font(.headline.weight(.semibold))
+                        Text("ARCHIVE WORKSPACE")
+                            .font(.system(size: 9, weight: .semibold, design: .rounded))
+                            .tracking(1.1)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.vertical, 8)
+                .listRowSeparator(.hidden)
+                .listRowBackground(Color.clear)
+            }
+            Section {
+                Label(language.text("Archive Browser"), systemImage: "archivebox.fill")
+                    .foregroundStyle(Color.accentColor)
+                Button { model.chooseInputs() } label: {
+                    Label { Text(language.text("Create Archive")) } icon: { ArchiveBoxIcon.sealed.frame(width: 16, height: 16) }
+                        .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                }
+                SettingsLink {
+                    Label(language.text("Engine Settings"), systemImage: "gearshape")
+                        .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                }
+            } header: {
+                HStack {
+                    Text(language.text("Workspace"))
+                    if model.usesMikuTheme { MikuThemeBadge() }
+                }
             }
             Section(language.text("Recent Archives")) {
-                Button { model.clearRecent() } label: { Label(language.text("Clear History"), systemImage: "clock.badge.xmark") }
-                    .disabled(model.recent.isEmpty && NSDocumentController.shared.recentDocumentURLs.isEmpty)
                 ForEach(model.recent, id: \.self) { url in
-                    Button(url.lastPathComponent) { model.open(url) }.help(url.path)
+                    Button { model.open(url) } label: {
+                        Label(url.lastPathComponent, systemImage: "doc.zipper")
+                            .lineLimit(1).truncationMode(.middle)
+                            .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                    }.help(url.path)
+                }
+                if !model.recent.isEmpty || !NSDocumentController.shared.recentDocumentURLs.isEmpty {
+                    Button { model.clearRecent() } label: {
+                        Label(language.text("Clear History"), systemImage: "clock.badge.xmark")
+                            .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                    }
                 }
                 Text(language.text("History is cleared when ArchiveDesk quits."))
                     .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             Section(language.text("Supported Formats")) {
-                Text(language.text("7-Zip 26.03 included"))
-                Text("IPA · APK")
-                Text("RAR · ZIP · 7z · TAR · ISO")
-                Text("CAB · ARJ · LZH · GZ · UUE…")
-            }.foregroundStyle(.secondary).font(.caption)
-        }.scrollContentBackground(model.usesMikuTheme ? .hidden : .automatic)
+                Label("ZIP · RAR · 7z · TAR · ISO", systemImage: "shippingbox")
+                Label("CAB · ARJ · LZH · GZ · UUE", systemImage: "doc.on.doc")
+                Label("IPA · APK", systemImage: "apps.iphone")
+                Text(language.text("7-Zip 26.03 included")).padding(.top, 3)
+            }
+            .foregroundStyle(.secondary)
+            .font(.caption)
+        }
+        .listStyle(.sidebar)
+        .buttonStyle(.plain)
+        .scrollContentBackground(.hidden)
     }
     func logPane(_ title: String, text: String) -> some View {
         VStack(alignment: .leading, spacing: 5) {
@@ -235,13 +478,72 @@ struct ContentView: View {
     }
 }
 
+private struct ArchiveWelcomeAction: View {
+    let title: String
+    let formats: String
+    let icon: ArchiveBoxIcon
+    let primary: Bool
+    let secondaryInk: Color
+    let action: () -> Void
+    @State private var hovering = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    icon
+                        .frame(width: 30, height: 30)
+                        .foregroundStyle(primary ? Color.white : Color.accentColor)
+                        .frame(width: 46, height: 46)
+                        .background {
+                            if primary {
+                                LinearGradient(colors: [Color(nsColor: .systemBlue), Color(nsColor: .systemIndigo)], startPoint: .topLeading, endPoint: .bottomTrailing)
+                                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            } else {
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .fill(Color.accentColor.opacity(0.11))
+                            }
+                        }
+                    Spacer()
+                    Image(systemName: "arrow.up.right")
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                }
+                Text(title)
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(.primary)
+                Text(formats)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(secondaryInk)
+            }
+            .padding(18)
+            .frame(maxWidth: .infinity, minHeight: 142, alignment: .leading)
+            .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .archiveGlass(cornerRadius: 22)
+        .overlay {
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .strokeBorder(Color.accentColor.opacity(hovering ? 0.40 : 0), lineWidth: 1.2)
+        }
+        .scaleEffect(hovering && !reduceMotion ? 1.012 : 1)
+        .animation(reduceMotion ? nil : .smooth(duration: 0.20), value: hovering)
+        .onHover { hovering = $0 }
+        .accessibilityLabel(title)
+        .accessibilityHint(formats)
+    }
+}
+
 struct ExtractionOptionsView: View {
     @EnvironmentObject var model: Model
     @EnvironmentObject var language: AppLanguage
     @Environment(\.dismiss) var dismiss
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            Text(language.text("Extraction Options")).font(.title2)
+            Label { Text(language.text("Extraction Options")).font(.title2.weight(.semibold)) } icon: {
+                ArchiveBoxIcon.open.frame(width: 27, height: 27).foregroundStyle(.tint)
+            }
             Text(language.text(model.extractionUseStaging ? "Staging uses the destination disk. Files are verified before publication." : "Direct mode asks before replacing existing files and keeps originals as backups. Failed or cancelled tasks may leave incomplete files.")).font(.caption).foregroundStyle(.secondary)
             Picker(language.text("When files already exist"), selection: $model.extractionPolicy) {
                 ForEach(ExtractionPolicy.allCases, id: \.self) { Text(language.text($0.rawValue)).tag($0) }
@@ -296,7 +598,7 @@ struct PackageInspectionView: View {
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }
             Button(language.text("Scan Again")) { model.inspectPackage() }.disabled(model.inspecting || model.busy)
-        }.padding(24).frame(width: 740, height: 640)
+        }.padding(24)
     }
 }
 
@@ -322,8 +624,15 @@ struct CreateView: View {
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Label(language.text("Create Archive"), systemImage: "archivebox.fill").font(.title2)
+            HStack(spacing: 12) {
+                ArchiveBoxIcon.sealed.frame(width: 28, height: 28).foregroundStyle(.tint)
+                    .padding(8).background(.tint.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(language.text("Create Archive")).font(.title2.weight(.semibold))
+                    Text(language.text("{0} source items · Folder structure preserved", String(model.inputs.count)))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 Spacer()
                 Button(language.text("Reset Options")) { options = CreationOptions(); profileSaved = false }
                 Button(language.text("Save as Default Profile")) {
@@ -332,8 +641,21 @@ struct CreateView: View {
                     }
                 }.disabled((try? options.validatedPatterns()) == nil)
             }
-            Text(language.text("{0} source items · Folder structure preserved", String(model.inputs.count))).foregroundStyle(.secondary)
-            ScrollView { VStack(alignment: .leading) { ForEach(model.inputs, id: \.self) { Text($0.path).font(.caption).textSelection(.enabled) } }.frame(maxWidth: .infinity, alignment: .leading) }.frame(height: 50)
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 6) {
+                    ForEach(model.inputs, id: \.self) { url in
+                        HStack(spacing: 8) {
+                            Image(systemName: url.hasDirectoryPath ? "folder" : "doc").foregroundStyle(.secondary).frame(width: 16)
+                            Text(url.lastPathComponent).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
+                            Spacer(minLength: 8)
+                            Text(url.deletingLastPathComponent().path).font(.caption).foregroundStyle(.secondary)
+                                .lineLimit(1).truncationMode(.middle)
+                        }.help(url.path).textSelection(.enabled)
+                    }
+                }.padding(.horizontal, 10).padding(.vertical, 6)
+            }
+            .frame(height: model.inputs.count == 1 ? 30 : 52)
+            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
             Picker("", selection: $section) {
                 Text(language.text("General")).tag(0)
                 Text(language.text("Security & Recovery")).tag(1)
@@ -402,7 +724,7 @@ struct CreateView: View {
                     Text(language.text("On macOS, ctime means status-change time, not creation time. The Windows creation-time switch is omitted. ZIP / 7z use engine defaults.")).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 }
-            }.formStyle(.grouped).frame(width: 612, height: 340)
+            }.formStyle(.grouped).frame(maxWidth: .infinity, maxHeight: .infinity)
             Text(language.text(profileSaved ? "Profile saved (without passwords, source paths, volume size or recovery ratio)." : "Passwords stay in memory. Creates new archives only; never replaces archives or deletes source files."))
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             HStack {
@@ -413,7 +735,7 @@ struct CreateView: View {
                 }.buttonStyle(.borderedProminent)
                     .disabled(password != confirmation || (split && (try? VolumeSize.mebibytes(volume, gibibytes: volumeGiB)) == nil) || model.inputs.isEmpty || (try? options.validatedPatterns()) == nil)
             }
-        }.frame(width: 612).padding(24)
+        }.padding(22)
             .onDisappear { password = ""; confirmation = "" }
             .onChange(of: options.format) { _, format in if format.isTar { password = ""; confirmation = ""; split = false; recovery = 0 } }
     }

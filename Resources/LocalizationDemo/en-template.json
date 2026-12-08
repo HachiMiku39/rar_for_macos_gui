@@ -133,6 +133,7 @@
     "Used: {0} · Free: {1}": "Used: {0} · Free: {1}",
     "Elapsed: {0}": "Elapsed: {0}",
     "Indeterminate": "Indeterminate",
+    "Last phase: {0}": "Last phase: {0}",
     "Current phase progress": "Current phase progress",
     "Destination volume: unavailable": "Destination volume: unavailable",
     "Current phase only. CPU/RAM/I/O: ArchiveDesk + active engine; 100% CPU = one core. I/O is sampled process disk traffic, not device utilization; cached reads may be zero. — means unavailable.": "Current phase only. CPU/RAM/I/O: ArchiveDesk + active engine; 100% CPU = one core. I/O is sampled process disk traffic, not device utilization; cached reads may be zero. — means unavailable.",

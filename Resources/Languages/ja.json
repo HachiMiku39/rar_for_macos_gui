@@ -133,6 +133,7 @@
     "Used: {0} · Free: {1}": "使用済み：{0} · 空き：{1}",
     "Elapsed: {0}": "経過時間：{0}",
     "Indeterminate": "進捗不明",
+    "Last phase: {0}": "最終フェーズ：{0}",
     "Current phase progress": "現在の段階の進捗",
     "Destination volume: unavailable": "保存先ボリューム：取得できません",
     "Current phase only. CPU/RAM/I/O: ArchiveDesk + active engine; 100% CPU = one core. I/O is sampled process disk traffic, not device utilization; cached reads may be zero. — means unavailable.": "進捗は現在の段階のみ。CPU／メモリ／I/O は ArchiveDesk と実行中エンジンの合計。CPU 100% は 1 コア相当です。I/O はプロセスのディスク転送量で、デバイス稼働率ではありません。キャッシュ読み取りはゼロの場合があります。— は取得不可です。",

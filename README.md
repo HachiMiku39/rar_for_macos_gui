@@ -2,6 +2,12 @@
 
 macOS 原生归档管理器，支持 macOS 14+、Apple Silicon 和 Intel。使用 SwiftUI 界面和独立命令行引擎，不自行实现 RAR 编解码。
 
+## 1.1.0-beta.7（build 23）
+
+- 在分屏中浏览归档时，侧栏和工具栏会随窗口宽度调整。手动显示或隐藏侧栏后，再次放大窗口会恢复宽屏时的选择。
+- 创建压缩包的选项可以在较矮的窗口中滚动，底部的“取消”和“选择保存位置”始终可见。首页使用开箱和封箱图标区分打开与创建，说明文字也适配了深浅色。
+- 在 Apple Silicon 上实测 740 × 550 点和 640 × 500 点的窗口。核心测试 99 项通过，12 项因测试环境跳过。应用及两个内置工具均包含 arm64 和 x86_64 架构。Intel 实机运行仍待验证。
+
 ## 1.1.0-beta.6（build 22）
 
 - **覆盖与跳过**。等待覆盖确认时，如果另一款应用保存了同名文件，ArchiveDesk 会停止替换并保留新版本。选择“不覆盖”的条目即使随后被移走，也会保持跳过。直接解压报告显示引擎实际写入的文件数。
@@ -47,7 +53,7 @@ macOS 使用 **AVFoundation / AVKit / ImageIO**，不是 iOS 的 FFmpeg 解码�
 
 ## 安装
 
-下载 `ArchiveDesk-1.1.0-beta.6-universal.dmg`，退出旧版后打开磁盘映像，把 ArchiveDesk 拖入“应用程序”。发布页也提供应用 ZIP、源码 ZIP 和 SHA-256 校验文件。[下载 1.1.0-beta.6](https://github.com/HachiMiku39/rar_for_macos_gui/releases/tag/v1.1.0-beta.6) · [全部版本](https://github.com/HachiMiku39/rar_for_macos_gui/releases)
+下载 `ArchiveDesk-1.1.0-beta.7-universal.dmg`，退出旧版后打开磁盘映像，把 ArchiveDesk 拖入“应用程序”。发布页也提供应用 ZIP、源码 ZIP 和 SHA-256 校验文件。[下载 1.1.0-beta.7](https://github.com/HachiMiku39/rar_for_macos_gui/releases/tag/v1.1.0-beta.7) · [全部版本](https://github.com/HachiMiku39/rar_for_macos_gui/releases)
 
 **1.0 正式版：** 采用圆角底板、透明留白的新 Dock 图标。CPU 主指标显示本软件占整机逻辑核心的比例（0–100%），另列活动监视器口径的进程 CPU（单核心满载为 100%，多核可超过 100%）。两项均统计 ArchiveDesk + 当前引擎，不包括其他应用。更新时先退出旧版本，再替换 Applications 中的应用。
 

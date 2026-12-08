@@ -133,6 +133,7 @@
     "Used: {0} · Free: {1}": "已用：{0} · 剩余：{1}",
     "Elapsed: {0}": "已用时间：{0}",
     "Indeterminate": "进度未知",
+    "Last phase: {0}": "最后阶段：{0}",
     "Current phase progress": "当前阶段进度",
     "Destination volume: unavailable": "目标磁盘卷：数据不可用",
     "Current phase only. CPU/RAM/I/O: ArchiveDesk + active engine; 100% CPU = one core. I/O is sampled process disk traffic, not device utilization; cached reads may be zero. — means unavailable.": "进度仅指当前阶段。CPU／内存／I/O：ArchiveDesk＋当前引擎；CPU 100% 表示占满一个核心。I/O 是采样的进程磁盘流量，不是设备繁忙率；缓存读取可能为零。— 表示数据不可用。",
