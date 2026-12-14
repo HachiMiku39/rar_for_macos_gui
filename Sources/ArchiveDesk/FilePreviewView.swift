@@ -53,12 +53,15 @@ struct FilePreviewView: View {
     @EnvironmentObject var language: AppLanguage
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Label(language.text("Preview"), systemImage: "eye")
-                Text(session.name).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+            HStack(spacing: 10) {
+                Label(language.text("Preview"), systemImage: "eye.fill")
+                    .font(.headline)
+                    .foregroundStyle(.secondary)
+                Text(session.name).font(.headline).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
                 Spacer()
                 Button(language.text("Close")) { model.closePreview() }.keyboardShortcut(.cancelAction)
-            }.padding(12).background(.bar)
+            }.padding(.horizontal, 16).padding(.vertical, 12).background(.bar)
+            Divider()
             if session.hasTextData {
                 HStack {
                     Picker(language.text("Text encoding"), selection: Binding(get: { session.textEncoding }, set: { session.setTextEncoding($0) })) {
@@ -101,63 +104,107 @@ struct FilePreviewView: View {
 
     @ViewBuilder private var previewContent: some View {
         if let text = session.text {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text(text.encoding).font(.caption).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Text(text.encoding)
+                        .font(.caption.weight(.medium))
+                        .padding(.horizontal, 8).padding(.vertical, 3)
+                        .background(Color.accentColor.opacity(0.14), in: Capsule())
+                        .foregroundStyle(Color.accentColor)
                     if text.inferred {
                         Text(language.text("Detected encoding; choose another if the text looks incorrect."))
                             .font(.caption).foregroundStyle(.secondary)
                     }
-                    if text.truncated { Text(language.text("Showing the first 256 KiB only.")).font(.caption).foregroundStyle(.orange) }
+                    if text.truncated {
+                        Text(language.text("Showing the first 256 KiB only."))
+                            .font(.caption.weight(.medium))
+                            .padding(.horizontal, 8).padding(.vertical, 3)
+                            .background(Color.orange.opacity(0.14), in: Capsule())
+                            .foregroundStyle(.orange)
+                    }
                     Spacer()
-                    Button(language.text("Copy preview text")) {
+                    Button {
                         NSPasteboard.general.clearContents(); NSPasteboard.general.setString(text.text, forType: .string)
+                    } label: {
+                        Label(language.text("Copy preview text"), systemImage: "doc.on.doc")
                     }
                 }
                 ScrollView([.horizontal, .vertical]) {
                     Text(verbatim: text.text).font(.system(.body, design: .monospaced)).textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .topLeading)
+                        .padding(14)
                 }
+                .background(.background.secondary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(.separator.opacity(0.5)))
             }.padding(16)
         } else if let player = session.player, let details = session.media {
             if details.hasVideo {
                 NativePlayerView(player: player, video: true)
             } else {
                 HSplitView {
-                    VStack(spacing: 12) {
+                    VStack(spacing: 16) {
                         artwork.frame(maxWidth: .infinity, maxHeight: .infinity)
                         if details.artworkUnavailable {
                             Text(language.text("Album artwork is damaged or exceeds preview limits. Audio playback is still available."))
                                 .font(.caption).foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
                         }
                         AudioPreviewControls(session: session)
-                    }.padding(16).frame(minWidth: 290)
+                    }.padding(18).frame(minWidth: 300)
                     ScrollView {
-                        VStack(alignment: .leading, spacing: 16) {
-                            Text(language.text("Music information")).font(.headline)
-                            if details.tags.isEmpty { Text(language.text("No readable music tags.")).foregroundStyle(.secondary) }
-                            ForEach(details.tags) { tag in
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(language.text(tag.label)).font(.caption).foregroundStyle(.secondary)
-                                    Text(verbatim: tag.value).textSelection(.enabled)
+                        VStack(alignment: .leading, spacing: 14) {
+                            Label(language.text("Music information"), systemImage: "music.note.list").font(.headline)
+                            if details.tags.isEmpty {
+                                Text(language.text("No readable music tags.")).foregroundStyle(.secondary)
+                            } else {
+                                VStack(alignment: .leading, spacing: 10) {
+                                    ForEach(details.tags) { tag in
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            Text(language.text(tag.label)).font(.caption).foregroundStyle(.secondary)
+                                            Text(verbatim: tag.value).font(.callout).textSelection(.enabled)
+                                        }
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        if tag.id != details.tags.last?.id { Divider().opacity(0.5) }
+                                    }
                                 }
+                                .padding(14)
+                                .background(.background.secondary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(.separator.opacity(0.45)))
                             }
                             if details.tagsLimited { Text(language.text("Some metadata was omitted to keep the preview bounded.")).font(.caption).foregroundStyle(.secondary) }
                         }.padding(18).frame(maxWidth: .infinity, alignment: .leading)
-                    }.frame(minWidth: 220, idealWidth: 280, maxWidth: 350)
+                    }.frame(minWidth: 230, idealWidth: 290, maxWidth: 360)
                 }
             }
         } else if let image = session.image {
             VStack(spacing: 8) {
-                Image(decorative: image, scale: 1).resizable().scaledToFit().padding(16)
+                Image(decorative: image, scale: 1).resizable().scaledToFit()
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
+                    .padding(16)
                 Text(language.text("Fit-to-window image preview · Animated images show the first frame."))
                     .font(.caption).foregroundStyle(.secondary).padding(.bottom, 10)
             }
         }
     }
     @ViewBuilder private var artwork: some View {
-        if let image = session.image { Image(decorative: image, scale: 1).resizable().scaledToFit().clipShape(RoundedRectangle(cornerRadius: 12)) }
-        else { Image(systemName: "music.note").font(.system(size: 96)).foregroundStyle(.secondary).accessibilityLabel(language.text("No album artwork")) }
+        if let image = session.image {
+            Image(decorative: image, scale: 1).resizable().scaledToFit()
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .shadow(color: .black.opacity(0.18), radius: 14, y: 6)
+        } else {
+            ZStack {
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .fill(LinearGradient(colors: [Color.accentColor.opacity(0.20), Color.accentColor.opacity(0.06)], startPoint: .topLeading, endPoint: .bottomTrailing))
+                    .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Color.accentColor.opacity(0.22)))
+                    .frame(width: 196, height: 196)
+                Image(systemName: "music.note")
+                    .font(.system(size: 72, weight: .light))
+                    .foregroundStyle(Color.accentColor.opacity(0.8))
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(language.text("No album artwork"))
+        }
     }
 }
 
@@ -165,6 +212,7 @@ private struct AudioPreviewControls: View {
     @ObservedObject var session: PreviewSession
     @EnvironmentObject var language: AppLanguage
     @State private var editing = false
+    @State private var didDrag = false
     @State private var scrub: Double = 0
     private var duration: Double { session.media?.duration ?? 0 }
     private func time(_ value: Double) -> String {
@@ -175,18 +223,43 @@ private struct AudioPreviewControls: View {
         VStack(spacing: 10) {
             HStack(spacing: 14) {
                 Button { session.seek(to: session.position - 15) } label: { Image(systemName: "gobackward.15") }
+                    .buttonStyle(.borderless).font(.title3)
                     .help(language.text("Back 15 seconds")).disabled(duration <= 0)
-                Button { session.togglePlayback() } label: { Image(systemName: session.isPlaying ? "pause.fill" : "play.fill").frame(width: 20) }
-                    .help(language.text(session.isPlaying ? "Pause" : "Play")).keyboardShortcut(.space, modifiers: [])
+                Button { session.togglePlayback() } label: {
+                    Image(systemName: session.isPlaying ? "pause.fill" : "play.fill")
+                        .font(.body.weight(.semibold))
+                        .frame(width: 34, height: 34)
+                        .background(Color.accentColor, in: Circle())
+                        .foregroundStyle(.white)
+                }
+                .buttonStyle(.plain)
+                .help(language.text(session.isPlaying ? "Pause" : "Play")).keyboardShortcut(.space, modifiers: [])
                 Button { session.seek(to: session.position + 15) } label: { Image(systemName: "goforward.15") }
+                    .buttonStyle(.borderless).font(.title3)
                     .help(language.text("Forward 15 seconds")).disabled(duration <= 0)
                 Spacer()
-                Image(systemName: "speaker.wave.2")
+                Image(systemName: "speaker.wave.2").foregroundStyle(.secondary)
                 Slider(value: $session.volume, in: 0...1).frame(width: 90).accessibilityLabel(language.text("Volume"))
-            }.buttonStyle(.borderless).font(.title3)
-            Slider(value: Binding(get: { min(max(0, editing ? scrub : session.position), max(1, duration)) }, set: { scrub = $0 }), in: 0...max(1, duration)) { changed in
-                if changed { scrub = session.position; editing = true }
-                else { editing = false; session.seek(to: scrub) }
+            }
+            Slider(
+                value: Binding(
+                    get: { min(max(0, editing ? scrub : session.position), max(1, duration)) },
+                    set: { value in
+                        scrub = value
+                        didDrag = true
+                        if !editing { session.seek(to: value) }
+                    }
+                ),
+                in: 0...max(1, duration)
+            ) { changed in
+                if changed {
+                    if !didDrag { scrub = session.position }
+                    editing = true
+                } else {
+                    editing = false
+                    didDrag = false
+                    session.seek(to: scrub)
+                }
             }.disabled(duration <= 0).accessibilityLabel(language.text("Playback position"))
             HStack {
                 Text(time(editing ? scrub : session.position)); Spacer(); Text(duration > 0 ? time(duration) : "—")

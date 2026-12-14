@@ -50,6 +50,13 @@ struct MikuPalette {
     let dark: Bool
     var accent: Color { dark ? Color(red: 0.40, green: 0.88, blue: 0.83) : Color(red: 0.00, green: 0.46, blue: 0.43) }
     var pink: Color { dark ? Color(red: 0.95, green: 0.56, blue: 0.73) : Color(red: 0.76, green: 0.13, blue: 0.39) }
+    static func primaryGradient(miku: Bool, dark: Bool) -> LinearGradient {
+        let palette = MikuPalette(dark: dark)
+        let colors = miku
+            ? [palette.accent, Color(nsColor: .systemTeal)]
+            : [Color(nsColor: .systemBlue), Color(nsColor: .systemIndigo)]
+        return LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing)
+    }
 }
 
 struct ArchiveBackdrop: View {
@@ -107,7 +114,7 @@ struct ArchiveBrandMark: View {
             RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
                 .strokeBorder(.white.opacity(0.34), lineWidth: 0.7)
         }
-        .shadow(color: Color(nsColor: .systemBlue).opacity(scheme == .dark ? 0.30 : 0.20), radius: size * 0.20, y: size * 0.10)
+        .shadow(color: (miku ? palette.accent : Color(nsColor: .systemBlue)).opacity(scheme == .dark ? 0.30 : 0.20), radius: size * 0.20, y: size * 0.10)
         .accessibilityHidden(true)
     }
 }

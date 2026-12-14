@@ -10,45 +10,75 @@ struct BatchQueueView: View {
     @Environment(\.dismiss) var dismiss
     @State private var secret = ""
     @State private var encoding: ZIPNameEncoding = .auto
+    private func badgeColor(_ state: String) -> Color {
+        switch state {
+        case "completed": return .green
+        case "failed": return .red
+        case "running": return .accentColor
+        case "cancelled": return .orange
+        default: return .secondary
+        }
+    }
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(language.text("Batch extraction queue")).font(.title2)
-            Text(language.text("Each archive uses a same-name folder. Failures do not stop later tasks. Existing folders use the selected conflict policy. Add only the first volume of each split archive.")).font(.caption)
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 4) {
+                Label(language.text("Batch extraction queue"), systemImage: "tray.full").font(.title2.weight(.semibold))
+                Text(language.text("Each archive uses a same-name folder. Failures do not stop later tasks. Existing folders use the selected conflict policy. Add only the first volume of each split archive.")).font(.caption).foregroundStyle(.secondary)
+            }
             List {
                 ForEach(Array(model.queue.enumerated()), id: \.element.id) { index, job in
-                    HStack {
-                        VStack(alignment: .leading) {
-                            Text(job.source.lastPathComponent).lineLimit(1)
-                            Text(language.text(job.state)).font(.caption).foregroundStyle(job.state == "failed" ? .red : .secondary)
-                            if !job.detail.isEmpty { Text(language.text(job.detail)).font(.caption).textSelection(.enabled) }
+                    HStack(spacing: 10) {
+                        Image(systemName: "doc.zipper").foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 8) {
+                                Text(job.source.lastPathComponent).font(.body.weight(.medium)).lineLimit(1).truncationMode(.middle)
+                                Text(language.text(job.state))
+                                    .font(.caption2.weight(.semibold))
+                                    .padding(.horizontal, 7).padding(.vertical, 2)
+                                    .background(badgeColor(job.state).opacity(0.14), in: Capsule())
+                                    .foregroundStyle(badgeColor(job.state))
+                            }
+                            if !job.detail.isEmpty { Text(language.text(job.detail)).font(.caption).foregroundStyle(.secondary).textSelection(.enabled) }
                         }
                         Spacer()
                         if let destination = job.destination { Button(language.text("Show in Finder")) { NSWorkspace.shared.activateFileViewerSelecting([destination]) } }
                         if !model.queueRunning {
-                            Button { if index > 0 { model.queue.swapAt(index, index - 1) } } label: { Image(systemName: "arrow.up") }.disabled(index == 0)
-                            Button { model.queue.remove(at: index) } label: { Image(systemName: "minus.circle") }
+                            Button { if index > 0 { model.queue.swapAt(index, index - 1) } } label: { Image(systemName: "arrow.up") }.buttonStyle(.borderless).disabled(index == 0)
+                            Button { model.queue.remove(at: index) } label: { Image(systemName: "minus.circle") }.buttonStyle(.borderless).foregroundStyle(.secondary)
                         }
-                    }
+                    }.padding(.vertical, 2)
                 }
             }
-            Picker(language.text("Existing files"), selection: $model.extractionPolicy) {
-                ForEach(ExtractionPolicy.allCases, id: \.self) { Text(language.text($0.rawValue)).tag($0) }
-            }.disabled(model.queueRunning)
-            Picker(language.text("ZIP filename encoding"), selection: $encoding) {
-                ForEach(ZIPNameEncoding.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-            }.disabled(model.queueRunning)
-            SecureField(language.text("Password for this batch (not saved)"), text: $secret).disabled(model.queueRunning)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(.separator.opacity(0.45)))
+            VStack(alignment: .leading, spacing: 10) {
+                Picker(language.text("Existing files"), selection: $model.extractionPolicy) {
+                    ForEach(ExtractionPolicy.allCases, id: \.self) { Text(language.text($0.rawValue)).tag($0) }
+                }.disabled(model.queueRunning || !model.extractionUseStaging)
+                if !model.extractionUseStaging {
+                    Text(language.text("Direct mode asks before replacing existing files and keeps originals as backups. Failed or cancelled tasks may leave incomplete files."))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Picker(language.text("ZIP filename encoding"), selection: $encoding) {
+                    ForEach(ZIPNameEncoding.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }.disabled(model.queueRunning)
+                SecureField(language.text("Password for this batch (not saved)"), text: $secret).textFieldStyle(.roundedBorder).disabled(model.queueRunning)
+            }
+            .padding(14)
+            .background(.background.secondary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             if model.queueRunning {
-                Text(model.status).lineLimit(1)
-                if let progress = model.progress { ProgressView(value: progress) } else { ProgressView().progressViewStyle(.linear) }
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(model.status).font(.caption).lineLimit(1)
+                    if let progress = model.progress { ProgressView(value: progress) } else { ProgressView().progressViewStyle(.linear) }
+                }
             }
             HStack {
-                Button(language.text("Close")) { dismiss() }
+                Button(language.text("Close")) { dismiss() }.keyboardShortcut(.cancelAction)
                 Spacer()
                 if model.queueRunning { Button(language.text("Cancel entire queue")) { model.cancelCurrentTask() } }
-                else { Button(language.text("Start queue…")) { model.startBatch(secret: secret, encoding: encoding); secret = "" }.disabled(model.queue.isEmpty) }
+                else { Button(language.text("Start queue…")) { model.startBatch(secret: secret, encoding: encoding); secret = "" }.buttonStyle(.borderedProminent).disabled(model.queue.isEmpty) }
             }
-        }.padding(20)
+        }.padding(22)
     }
 }
 
@@ -123,44 +153,68 @@ struct ChecksumView: View {
     @StateObject private var model = ChecksumModel()
     @State private var algorithm: ChecksumAlgorithm = .sha256
     @State private var expected = ""
+    private func stateColor(_ state: String) -> Color {
+        switch state {
+        case "Match": return .green
+        case "Mismatch": return .red
+        case "Calculated": return .accentColor
+        default: return .orange
+        }
+    }
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(language.text("File checksums")).font(.title2)
+        VStack(alignment: .leading, spacing: 14) {
+            Label(language.text("File checksums"), systemImage: "checkmark.shield").font(.title2.weight(.semibold))
             HStack {
                 Picker(language.text("Algorithm"), selection: $algorithm) { ForEach(ChecksumAlgorithm.allCases, id: \.self) { Text($0.rawValue).tag($0) } }.frame(width: 210)
-                Button(language.text("Choose files…")) { expected = ""; model.calculate(algorithm: algorithm) }
+                Button(language.text("Choose files…")) { expected = ""; model.calculate(algorithm: algorithm) }.buttonStyle(.borderedProminent)
                 Button(language.text("Import checksum list…")) { expected = ""; model.importList() }
             }.disabled(model.busy)
             Text(language.text("GNU SHA-256 / MD5 lists: hash, two spaces, relative filename. MD5 is for compatibility, not security authentication.")).font(.caption).foregroundStyle(.secondary)
             List(model.rows) { row in
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(row.file).lineLimit(1).truncationMode(.middle)
-                    Text(row.algorithm.rawValue + " · " + language.text(row.state)).foregroundStyle(row.state == "Mismatch" ? .red : .secondary)
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 8) {
+                        Text(row.file).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle)
+                        Spacer()
+                        Text(row.algorithm.rawValue + " · " + language.text(row.state))
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 7).padding(.vertical, 2)
+                            .background(stateColor(row.state).opacity(0.14), in: Capsule())
+                            .foregroundStyle(stateColor(row.state))
+                    }
                     HStack {
-                        Text(row.digest).font(.caption.monospaced()).textSelection(.enabled)
+                        Text(row.digest).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
+                        Spacer()
                         if !row.digest.isEmpty {
                             Button { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(row.digest, forType: .string) } label: { Image(systemName: "doc.on.doc") }
+                                .buttonStyle(.borderless)
                                 .help(language.text("Copy results"))
                         }
                     }
-                }
+                }.padding(.vertical, 3)
             }
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(.separator.opacity(0.45)))
             if model.rows.count == 1, let row = model.rows.first, !row.digest.isEmpty {
-                TextField(language.text("Paste expected checksum"), text: $expected).textFieldStyle(.roundedBorder)
-                if !expected.isEmpty {
-                    let normalized = FileChecksums.normalized(expected, algorithm: row.algorithm)
-                    Text(language.text(normalized == nil ? "Invalid checksum" : normalized == row.digest ? "Match" : "Mismatch"))
-                        .foregroundStyle(normalized == row.digest ? .green : .red)
+                HStack(spacing: 10) {
+                    TextField(language.text("Paste expected checksum"), text: $expected).textFieldStyle(.roundedBorder)
+                    if !expected.isEmpty {
+                        let normalized = FileChecksums.normalized(expected, algorithm: row.algorithm)
+                        let label = normalized == nil ? "Invalid checksum" : normalized == row.digest ? "Match" : "Mismatch"
+                        let matched = normalized == row.digest
+                        Label(language.text(label), systemImage: matched ? "checkmark.circle.fill" : "xmark.circle.fill")
+                            .font(.callout.weight(.medium))
+                            .foregroundStyle(matched ? .green : .red)
+                    }
                 }
             }
-            if model.busy { Text(model.current).lineLimit(1); ProgressView(value: model.fraction) }
+            if model.busy { Text(model.current).font(.caption).lineLimit(1); ProgressView(value: model.fraction) }
             if let error = model.error { Text(error).foregroundStyle(.red).textSelection(.enabled) }
             HStack {
                 Button(language.text("Copy results")) { model.copy() }.disabled(model.rows.isEmpty)
                 Spacer()
                 if model.busy { Button(language.text("Cancel")) { model.cancel() } }
-                Button(language.text("Close")) { model.cancel(); dismiss() }
+                Button(language.text("Close")) { model.cancel(); dismiss() }.keyboardShortcut(.cancelAction)
             }
-        }.padding(20).onDisappear { model.cancel() }
+        }.padding(22).onDisappear { model.cancel() }
     }
 }

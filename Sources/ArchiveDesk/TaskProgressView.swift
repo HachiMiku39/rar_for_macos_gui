@@ -188,12 +188,17 @@ struct TaskMetricsView: View {
                 .font(.caption)
             if let total = sample.capacity, let free = sample.free, total > 0 {
                 let used = total - min(free, total)
-                HStack {
-                    Label(language.text("Destination volume"), systemImage: "externaldrive")
-                    Spacer()
-                    Text(language.text("Used: {0} · Free: {1}", byteText(used), byteText(free)))
-                    Text((Double(used) / Double(total)).formatted(.percent.precision(.fractionLength(1)).locale(language.locale)))
-                }.font(.caption)
+                let fraction = min(1, max(0, Double(used) / Double(total)))
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        Label(language.text("Destination volume"), systemImage: "externaldrive")
+                        Spacer()
+                        Text(language.text("Used: {0} · Free: {1}", byteText(used), byteText(free)))
+                        Text(fraction.formatted(.percent.precision(.fractionLength(1)).locale(language.locale)))
+                    }.font(.caption)
+                    ProgressView(value: fraction)
+                        .tint(fraction > 0.9 ? .orange : .accentColor)
+                }
             } else {
                 Text(language.text("Destination volume: unavailable")).font(.caption)
             }
@@ -205,7 +210,10 @@ struct TaskMetricsView: View {
             Label(language.text(title), systemImage: icon)
                 .font(.caption).foregroundStyle(.secondary)
             Text(verbatim: value).font(.system(detailed ? .headline : .callout, design: .rounded, weight: .semibold))
-        }.frame(maxWidth: .infinity, alignment: .leading)
-         .accessibilityElement(children: .combine)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, detailed ? 10 : 8).padding(.vertical, detailed ? 8 : 6)
+        .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .accessibilityElement(children: .combine)
     }
 }

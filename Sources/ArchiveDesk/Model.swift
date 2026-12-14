@@ -85,7 +85,6 @@ import ArchiveCore
     var usesMikuTheme: Bool { colorTheme == "miku" }
     private var openedCopies: [URL] = []
     @Published var rar = UserDefaults.standard.string(forKey: "rar") ?? "/opt/homebrew/bin/rar"
-    @Published var unrar = UserDefaults.standard.string(forKey: "unrar") ?? "/opt/homebrew/bin/unrar"
     @Published var sevenZip = UserDefaults.standard.string(forKey: "sevenZipOverrideV2") ?? ""
     private var sessionID = UUID()
     private var session: ArchiveSession? { didSet { sessionID = UUID() } }
@@ -405,7 +404,7 @@ import ArchiveCore
             let args = try ArchiveCommands.list(archive, password: password, using: .sevenZip, encoding: zipEncoding)
             editRefusal = "Archive must be listed successfully before editing."
             entries = []; selection = []; directory = ""
-            launch(language.text("Reading archive"), executable: executable(for: archive), args: args, secret: password, preparing: archive) { result in
+            launch(language.text("Reading archive"), executable: executable(for: archive), args: args, secret: password, preparing: archive, success: { result in
                 let parsed = result.archiveEntries(backend: .sevenZip)
                 guard Set(parsed.map(\.path)).count == parsed.count else { self.error = self.language.text("Duplicate paths prevent reliable item selection."); return }
                 self.entries = parsed
@@ -416,7 +415,7 @@ import ArchiveCore
                 self.packageKind = kind == .ipa || kind == .apk || ["ipa", "apk"].contains(archive.pathExtension.lowercased()) ? kind : nil
                 self.packageReport = nil
                 self.status = self.language.text("{0} items · {1}", String(parsed.count), archive.lastPathComponent)
-            }
+            })
         } catch { self.error = language.message(error) }
     }
     func cancelInspection() { inspectionTask?.cancel(); inspectionID = UUID() }
@@ -447,7 +446,7 @@ import ArchiveCore
                     packageReport = PackageReport(kind: packageKind ?? .other, warnings: [error.localizedDescription])
                 }
             }
-            inspecting = false
+            if inspectionID == id { inspecting = false }
         }
     }
     func extract(selected: Bool) {
@@ -466,15 +465,18 @@ import ArchiveCore
         let destination = extractionNewFolder ? parent.appendingPathComponent(archive.deletingPathExtension().lastPathComponent + "-" + String(UUID().uuidString.prefix(8)), isDirectory: true) : parent
         do {
             try ExtractionMerger.checkDirectory(parent)
-            if extractionNewFolder { try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false) }
             let useStaging = extractionUseStaging
             let stage = useStaging ? try ExtractionStaging.create(in: parent) : destination
+            if extractionNewFolder {
+                do { try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false) }
+                catch { if useStaging { try? FileManager.default.removeItem(at: stage) }; throw error }
+            }
             monitorLocation = destination
             showExtraction = false; busy = true; stdout = ""; stderr = ""; status = language.text("Extracting to {0}", destination.lastPathComponent)
             presentTaskProgress("Extracting")
             let source = session?.workingURL ?? archive, chosen = extractionSelection, secret = password, engine = resolvedSevenZip, engineRunner = runner
             let policy = extractionPolicy, openFolder = extractionOpenFolder, encoding = zipEncoding
-            let mobile = packageKind != nil && useStaging
+            let mobile = (packageKind == .ipa || packageKind == .apk) && useStaging
             let log = taskLog(), id = monitorID
             exportTask = Task {
                 defer { busy = false; progress = nil; if useStaging { try? FileManager.default.removeItem(at: stage) } }
@@ -590,26 +592,7 @@ import ArchiveCore
                 let done = NSAlert(); done.messageText = language.text("Archive updated")
                 done.informativeText = language.text("Original backup: {0}", backup.path); done.addButton(withTitle: language.text("OK"))
                 if let window = NSApp.windows.first(where: { $0.isVisible && $0.canBecomeMain }) { done.beginSheetModal(for: window) { _ in } }
-            } catch { busy = false; self.error = language.message(error); status = language.text("Editing stopped. The original archive was not replaced.") }
-        }
-    }
-    private func exportPackage(_ archive: URL, to destination: URL, selected: [String]) {
-        busy = true; progress = nil; stdout = ""; stderr = ""; status = language.text("Exporting Package")
-        let engine = resolvedSevenZip, secret = password, engineRunner = runner
-        let log = taskLog()
-        exportTask = Task {
-            defer { busy = false; progress = nil }
-            do {
-                let work = Task.detached(priority: .userInitiated) {
-                    try await PackageExporter.extract(archive: archive, destination: destination, selected: selected, sevenZip: engine, password: secret, runner: engineRunner, update: log)
-                }
-                let renamed = try await withTaskCancellationHandler(operation: { try await work.value }, onCancel: { work.cancel() })
-                status = renamed == 0 ? language.text("Package Export Complete") : language.text("Export complete. Conflicting names were renamed; see the path-map JSON.")
-                NSWorkspace.shared.activateFileViewerSelecting([destination])
-            } catch {
-                self.error = language.text(error.localizedDescription)
-                status = language.text("Export incomplete. Partial files may remain in the destination.")
-            }
+            } catch { self.error = language.message(error); status = language.text("Editing stopped. The original archive was not replaced."); busy = false }
         }
     }
     func test() {
@@ -654,18 +637,22 @@ import ArchiveCore
             }
         } catch { self.error = language.message(error) }
     }
-    func archiveInfo() {
-        guard let archive else { return }
-        let files = entries.filter { !$0.isDirectory }
-        let bytes = files.reduce(UInt64(0)) { total, item in
+    var totalUncompressedBytes: UInt64 {
+        entries.filter { !$0.isDirectory }.reduce(UInt64(0)) { total, item in
             let sum = total.addingReportingOverflow(UInt64(item.size) ?? 0)
             return sum.overflow ? UInt64.max : sum.partialValue
         }
+    }
+    func archiveInfo() {
+        guard let archive else { return }
+        let files = entries.filter { !$0.isDirectory }
+        let bytes = totalUncompressedBytes
+        let formatted = ByteCountFormatter.string(fromByteCount: Int64(min(bytes, UInt64(Int64.max))), countStyle: .file)
         let alert = NSAlert()
         alert.messageText = language.text("Archive Information")
         alert.informativeText = archive.lastPathComponent + "\n" +
             language.text("Files: {0} · Folders: {1}", String(files.count), String(entries.filter(\.isDirectory).count)) + "\n" +
-            language.text("Uncompressed Size: {0} bytes", String(bytes)) + "\n" +
+            language.text("Uncompressed Size: {0} bytes", "\(formatted) · \(bytes)") + "\n" +
             language.text("Based on the loaded listing, not a complete format-property inspection.")
         alert.addButton(withTitle: language.text("OK")); alert.runModal()
     }

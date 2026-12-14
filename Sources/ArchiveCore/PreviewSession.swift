@@ -177,8 +177,10 @@ import CoreGraphics
 
     public func seek(to seconds: Double) {
         guard phase == .ready, let duration = media?.duration, duration > 0, seconds.isFinite else { return }
+        let clamped = min(duration, max(0, seconds))
+        position = clamped
         player?.currentItem?.cancelPendingSeeks()
-        player?.seek(to: CMTime(seconds: min(duration, max(0, seconds)), preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        player?.seek(to: CMTime(seconds: clamped, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
     }
 
     private func releaseResources() {

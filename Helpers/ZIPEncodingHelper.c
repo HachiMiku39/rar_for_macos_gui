@@ -15,7 +15,7 @@
 
 static int fail(struct archive *a, const char *message) {
     const char *detail = a ? archive_error_string(a) : NULL;
-    if (detail && (strstr(detail, "Incorrect passphrase") || strstr(detail, "incorrect passphrase") || strstr(detail, "Incorrect password"))) {
+    if (detail && (strstr(detail, "Incorrect passphrase") || strstr(detail, "incorrect passphrase") || strstr(detail, "Incorrect password") || strstr(detail, "Passphrase required") || strstr(detail, "passphrase required"))) {
         fprintf(stderr, "ERROR: Wrong password\n");
         return 2;
     }

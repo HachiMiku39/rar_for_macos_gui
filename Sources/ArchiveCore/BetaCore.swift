@@ -245,7 +245,9 @@ public enum FileExportPasswordError: LocalizedError, Equatable {
         let diagnostic = result.stderr.lowercased()
         return diagnostic.contains("error: wrong password") ||
             diagnostic.contains("error: data error in encrypted file. wrong password") ||
-            diagnostic.contains("error: password is incorrect")
+            diagnostic.contains("error: password is incorrect") ||
+            diagnostic.contains("incorrect passphrase") ||
+            diagnostic.contains("passphrase required")
     }
 }
 

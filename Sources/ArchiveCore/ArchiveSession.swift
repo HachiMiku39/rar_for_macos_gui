@@ -107,7 +107,9 @@ public enum ArchiveEditor {
                 try ArchiveCommands.literalSelection([input.lastPathComponent])
                 guard !input.lastPathComponent.hasPrefix("-"), input.lastPathComponent != ".", input.resolvingSymlinksInPath() != archive.resolvingSymlinksInPath(), !root.path.hasPrefix(input.resolvingSymlinksInPath().path + "/") else { throw ArchiveError.invalid("The archive or its parent cannot be added to itself.") }
                 var sources = [input]
-                if let walk = fm.enumerator(at: input, includingPropertiesForKeys: [.isSymbolicLinkKey, .isRegularFileKey, .isDirectoryKey]) { for case let file as URL in walk { sources.append(file) } }
+                if let walk = fm.enumerator(at: input, includingPropertiesForKeys: [.isSymbolicLinkKey, .isRegularFileKey, .isDirectoryKey]) {
+                    while let file = walk.nextObject() as? URL { sources.append(file) }
+                }
                 var bytes = 0
                 guard sources.count <= 50_000 else { throw PackageFailure.limit }
                 for file in sources {
@@ -122,7 +124,7 @@ public enum ArchiveEditor {
             }
             guard let walk = fm.enumerator(at: payload, includingPropertiesForKeys: [.isSymbolicLinkKey, .isRegularFileKey, .isDirectoryKey]) else { throw ArchiveError.invalid("Cannot read source files.") }
             var files: [ArchiveEntry] = []
-            for case let file as URL in walk {
+            while let file = walk.nextObject() as? URL {
                 try Task.checkCancellation()
                 let v = try file.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey, .isDirectoryKey, .fileSizeKey])
                 guard v.isSymbolicLink != true, v.isRegularFile == true || v.isDirectory == true else { throw ArchiveError.invalid("Links and special files cannot be added.") }
@@ -197,7 +199,7 @@ public enum ExtractionMerger {
         try checkDirectory(destination)
         guard let walk = fm.enumerator(at: stage, includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]) else { throw ArchiveError.invalid("Cannot read extracted files.") }
         var files: [URL] = []
-        for case let file as URL in walk { try Task.checkCancellation(); files.append(file) }
+        while let file = walk.nextObject() as? URL { try Task.checkCancellation(); files.append(file) }
         files.sort { $0.path < $1.path }
         var report = ExtractionReport()
         for file in files {

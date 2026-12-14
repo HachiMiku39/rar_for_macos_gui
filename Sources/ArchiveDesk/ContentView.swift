@@ -10,6 +10,7 @@ struct ContentView: View {
     @EnvironmentObject var language: AppLanguage
     @Environment(\.colorScheme) private var colorScheme
     @State private var showLog = false
+    @State private var isDropTargeted = false
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var wideColumnVisibility: NavigationSplitViewVisibility = .all
     @State private var windowSize = CGSize(width: 1080, height: 740)
@@ -32,14 +33,20 @@ struct ContentView: View {
                 Text(language.text(model.editRefusal)).font(.caption).foregroundStyle(.secondary).padding(.horizontal, 14)
             }
             if let kind = model.packageKind {
-                HStack {
+                HStack(spacing: 10) {
                     Label(language.text(kind.rawValue), systemImage: kind == .ipa ? "iphone" : "apps.iphone")
-                    Text(language.text("Read-only package · Extraction does not remove protection")).font(.caption).foregroundStyle(.secondary)
+                        .font(.callout.weight(.semibold))
+                    Text(language.text("Read-only package · Extraction does not remove protection"))
+                        .font(.caption).foregroundStyle(.secondary)
                     Spacer()
-                    Button(language.text(model.inspecting ? "Inspection in progress…" : "Inspect Package")) { model.inspectPackage() }.disabled(model.busy)
-                }.padding(.horizontal, 14).padding(.bottom, 8)
+                    Button(language.text(model.inspecting ? "Inspection in progress…" : "Inspect Package")) { model.inspectPackage() }
+                        .buttonStyle(.borderedProminent).controlSize(.small).disabled(model.busy)
+                }
+                .padding(.horizontal, 14).padding(.vertical, 8)
+                .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .padding(.horizontal, 16).padding(.bottom, 6)
                 if kind != .ipa && kind != .apk {
-                    Text(language.text("Package structure does not match IPA or APK. It can still be browsed as an archive.")).font(.caption).foregroundStyle(.orange).padding(.horizontal, 14)
+                    Text(language.text("Package structure does not match IPA or APK. It can still be browsed as an archive.")).font(.caption).foregroundStyle(.orange).padding(.horizontal, 18).padding(.bottom, 4)
                 }
             }
             if model.archive == nil {
@@ -195,12 +202,42 @@ struct ContentView: View {
                 ToolbarItem(placement: .primaryAction) { appearanceMenu }
             }
         }
-        .dropDestination(for: URL.self) { urls, _ in guard !model.busy else { return false }; model.receive(urls); return true }
-        .sheet(isPresented: $model.showCreate) { CreateView().environmentObject(model).frame(width: sheetWidth(660), height: sheetHeight(600)) }
-        .sheet(isPresented: $model.showExtraction) { ExtractionOptionsView().environmentObject(model).environmentObject(language) }
-        .sheet(isPresented: $model.showPackage) { PackageInspectionView().environmentObject(model).environmentObject(language).frame(width: sheetWidth(740), height: sheetHeight(640)) }
-        .sheet(isPresented: $model.showQueue) { BatchQueueView().environmentObject(model).environmentObject(language).frame(width: sheetWidth(690), height: sheetHeight(530)) }
-        .sheet(isPresented: $model.showChecksums) { ChecksumView().environmentObject(language).frame(width: sheetWidth(720), height: sheetHeight(540)) }
+        .dropDestination(for: URL.self) { urls, _ in guard !model.busy else { return false }; model.receive(urls); return true } isTargeted: { targeted in
+            isDropTargeted = targeted && !model.busy
+        }
+        .overlay {
+            if isDropTargeted {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2.5, dash: [8, 5]))
+                    .background(Color.accentColor.opacity(0.06), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .padding(10)
+                    .allowsHitTesting(false)
+            }
+        }
+        .sheet(isPresented: $model.showCreate) {
+            CreateView().environmentObject(model).environmentObject(language).environment(\.locale, language.locale)
+                .archiveTheme(miku: model.usesMikuTheme).preferredColorScheme(model.colorScheme)
+                .frame(width: sheetWidth(660), height: sheetHeight(600))
+        }
+        .sheet(isPresented: $model.showExtraction) {
+            ExtractionOptionsView().environmentObject(model).environmentObject(language).environment(\.locale, language.locale)
+                .archiveTheme(miku: model.usesMikuTheme).preferredColorScheme(model.colorScheme)
+        }
+        .sheet(isPresented: $model.showPackage) {
+            PackageInspectionView().environmentObject(model).environmentObject(language).environment(\.locale, language.locale)
+                .archiveTheme(miku: model.usesMikuTheme).preferredColorScheme(model.colorScheme)
+                .frame(width: sheetWidth(740), height: sheetHeight(640))
+        }
+        .sheet(isPresented: $model.showQueue) {
+            BatchQueueView().environmentObject(model).environmentObject(language).environment(\.locale, language.locale)
+                .archiveTheme(miku: model.usesMikuTheme).preferredColorScheme(model.colorScheme)
+                .frame(width: sheetWidth(690), height: sheetHeight(530))
+        }
+        .sheet(isPresented: $model.showChecksums) {
+            ChecksumView().environmentObject(language).environment(\.locale, language.locale)
+                .archiveTheme(miku: model.usesMikuTheme).preferredColorScheme(model.colorScheme)
+                .frame(width: sheetWidth(720), height: sheetHeight(540))
+        }
         .quickLookPreview($model.quickLookURL)
         .alert(language.text("Operation Unsuccessful"), isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) { Button(language.text("OK")) { model.error = nil } } message: { Text(language.text(model.error ?? "")) }
         .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
@@ -259,27 +296,53 @@ struct ContentView: View {
     }
 
     private func navigationBar(for archive: URL) -> some View {
-        HStack(spacing: 12) {
+        let components = model.directory.isEmpty ? [String]() : model.directory.split(separator: "/").map(String.init)
+        let totalSize = ByteCountFormatter.string(fromByteCount: Int64(min(model.totalUncompressedBytes, UInt64(Int64.max))), countStyle: .file)
+        return HStack(spacing: 12) {
             ArchiveBoxIcon.open
                 .frame(width: 25, height: 25)
                 .foregroundStyle(.white)
                 .frame(width: 42, height: 42)
                 .background(
-                    LinearGradient(colors: [Color(nsColor: .systemBlue), Color(nsColor: .systemIndigo)], startPoint: .topLeading, endPoint: .bottomTrailing),
+                    MikuPalette.primaryGradient(miku: model.usesMikuTheme, dark: colorScheme == .dark),
                     in: RoundedRectangle(cornerRadius: 13, style: .continuous)
                 )
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
-                Text(model.directory.isEmpty ? language.text("Archive Root") : model.directory)
-                    .font(.headline).lineLimit(1).truncationMode(.middle)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 4) {
+                        Button(language.text("Archive Root")) { model.navigate("") }
+                            .buttonStyle(.plain)
+                            .font(.headline.weight(components.isEmpty ? .semibold : .regular))
+                            .foregroundStyle(components.isEmpty ? .primary : .secondary)
+                        ForEach(Array(components.enumerated()), id: \.offset) { index, segment in
+                            Image(systemName: "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                            let targetPath = components[0...index].joined(separator: "/")
+                            let isCurrent = index == components.count - 1
+                            Button(segment) { model.navigate(targetPath) }
+                                .buttonStyle(.plain)
+                                .font(.headline.weight(isCurrent ? .semibold : .regular))
+                                .foregroundStyle(isCurrent ? .primary : .secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                }
                 Text(archive.path).font(.caption).foregroundStyle(.secondary)
                     .lineLimit(1).truncationMode(.middle).textSelection(.enabled).help(archive.path)
             }
             Spacer(minLength: 8)
-            Text(language.text("{0} items", String(model.visibleTotal)))
-                .font(.caption.weight(.medium)).monospacedDigit().foregroundStyle(.secondary)
-                .padding(.horizontal, 9).padding(.vertical, 5)
-                .background(.quaternary.opacity(0.65), in: Capsule())
+            HStack(spacing: 6) {
+                Text(language.text("{0} items", String(model.visibleTotal)))
+                if model.totalUncompressedBytes > 0 {
+                    Text("·").foregroundStyle(.tertiary)
+                    Text(totalSize)
+                }
+            }
+            .font(.caption.weight(.medium)).monospacedDigit().foregroundStyle(.secondary)
+            .padding(.horizontal, 10).padding(.vertical, 5)
+            .background(.quaternary.opacity(0.65), in: Capsule())
             ControlGroup {
                 Button { model.goUp() } label: { Label(language.text("Up One Level"), systemImage: "chevron.up") }
                     .disabled(model.directory.isEmpty).help(language.text("Up One Level"))
@@ -326,16 +389,39 @@ struct ContentView: View {
         .background(.bar)
         .overlay(alignment: .top) { Divider() }
     }
+    private func entryColor(for item: ArchiveEntry) -> Color {
+        if item.isDirectory { return .accentColor }
+        switch item.category {
+        case "Image": return .pink
+        case "Video": return .purple
+        case "Audio": return .orange
+        case "Archive": return .indigo
+        case "PDF document": return .red
+        case "Text": return .teal
+        case "Office document": return .blue
+        default: return .secondary
+        }
+    }
     private var nameColumn: some TableColumnContent<ArchiveEntry, Never> {
         TableColumn(language.text("Name / Path")) { (item: ArchiveEntry) in
             HStack(spacing: 10) {
-                let iconColor: Color = item.isDirectory ? .accentColor : item.category == "Image" ? .pink : item.category == "Video" ? .purple : item.category == "Audio" ? .orange : .secondary
+                let iconColor = entryColor(for: item)
                 Image(systemName: item.symbol)
                     .symbolRenderingMode(.hierarchical)
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(iconColor)
                     .frame(width: 28, height: 28)
-                    .background(iconColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .background(iconColor.opacity(0.11), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(alignment: .bottomTrailing) {
+                        if item.isEncrypted {
+                            Image(systemName: "lock.fill")
+                                .font(.system(size: 8, weight: .bold))
+                                .foregroundStyle(.orange)
+                                .padding(2)
+                                .background(.background, in: Circle())
+                                .offset(x: 2, y: 2)
+                        }
+                    }
                     .accessibilityHidden(true)
                 Text(model.filter.isEmpty ? item.name : item.path)
                     .fontWeight(item.isDirectory ? .semibold : .regular).lineLimit(1)
@@ -346,13 +432,15 @@ struct ContentView: View {
 
     private var sizeColumn: some TableColumnContent<ArchiveEntry, Never> {
         TableColumn(language.text("Size")) { (item: ArchiveEntry) in
-            if item.isDirectory {
-                Text("—").foregroundStyle(.tertiary)
-            } else {
-                Text(Int64(item.size).map { $0.formatted(.byteCount(style: .file).locale(language.locale)) } ?? item.size)
-                    .monospacedDigit().help(item.size)
-            }
-        }.width(90)
+            Group {
+                if item.isDirectory {
+                    Text("—").foregroundStyle(.tertiary)
+                } else {
+                    Text(Int64(item.size).map { $0.formatted(.byteCount(style: .file).locale(language.locale)) } ?? item.size)
+                        .monospacedDigit().help(item.size)
+                }
+            }.frame(maxWidth: .infinity, alignment: .trailing)
+        }.width(92)
     }
 
     private func entryTable(width: CGFloat) -> some View {
@@ -486,6 +574,8 @@ private struct ArchiveWelcomeAction: View {
     let secondaryInk: Color
     let action: () -> Void
     @State private var hovering = false
+    @Environment(\.mikuTheme) private var miku
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -498,7 +588,7 @@ private struct ArchiveWelcomeAction: View {
                         .frame(width: 46, height: 46)
                         .background {
                             if primary {
-                                LinearGradient(colors: [Color(nsColor: .systemBlue), Color(nsColor: .systemIndigo)], startPoint: .topLeading, endPoint: .bottomTrailing)
+                                MikuPalette.primaryGradient(miku: miku, dark: colorScheme == .dark)
                                     .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                             } else {
                                 RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -565,39 +655,73 @@ struct PackageInspectionView: View {
     @EnvironmentObject var model: Model
     @EnvironmentObject var language: AppLanguage
     @Environment(\.dismiss) var dismiss
+    private func protectionColor(_ protection: String) -> Color {
+        switch protection {
+        case "Encrypted", "Packer suspected": return .red
+        case "Mixed": return .orange
+        case "No active FairPlay encryption detected", "No known packer signatures detected", "No active encryption flag", "No encryption command": return .green
+        default: return .secondary
+        }
+    }
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Label(language.text("Package Inspection"), systemImage: "shippingbox").font(.title2)
+                Label(language.text("Package Inspection"), systemImage: "shippingbox.fill").font(.title2.weight(.semibold))
                 Spacer()
                 if model.inspecting { ProgressView().controlSize(.small); Button(language.text("Cancel Task")) { model.cancelInspection() } }
                 Button(language.text("Close")) { dismiss() }.keyboardShortcut(.cancelAction)
             }
-            Text(model.archive?.lastPathComponent ?? "").foregroundStyle(.secondary)
-            Text(language.text("Inspection uses a temporary copy and never runs package code. You can close this panel and continue browsing.")).font(.caption)
+            Text(model.archive?.lastPathComponent ?? "").font(.callout.weight(.medium)).foregroundStyle(.secondary)
+            Text(language.text("Inspection uses a temporary copy and never runs package code. You can close this panel and continue browsing.")).font(.caption).foregroundStyle(.secondary)
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     if let report = model.packageReport {
-                        Text(language.text(report.kind.rawValue)).font(.headline)
-                        ForEach(report.fields) { field in
-                            HStack(alignment: .top) { Text(language.text(field.label)).foregroundStyle(.secondary).frame(width: 190, alignment: .leading); Text(language.text(field.value)).textSelection(.enabled); Spacer() }
+                        let statusColor = protectionColor(report.protection)
+                        HStack(spacing: 10) {
+                            Text(language.text(report.kind.rawValue)).font(.headline)
+                            Spacer()
+                            Label(language.text(report.protection), systemImage: statusColor == .green ? "checkmark.shield.fill" : statusColor == .red ? "lock.shield.fill" : "exclamationmark.shield.fill")
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 10).padding(.vertical, 4)
+                                .background(statusColor.opacity(0.14), in: Capsule())
+                                .foregroundStyle(statusColor)
                         }
-                        Divider()
-                        Text(language.text("Protection") + ": " + language.text(report.protection)).font(.headline)
-                        ForEach(Array(report.warnings.enumerated()), id: \.offset) { _, warning in Text(language.text(warning)).foregroundStyle(.orange).textSelection(.enabled) }
+                        VStack(alignment: .leading, spacing: 8) {
+                            ForEach(report.fields) { field in
+                                HStack(alignment: .top) {
+                                    Text(language.text(field.label)).foregroundStyle(.secondary).frame(width: 190, alignment: .leading)
+                                    Text(language.text(field.value)).textSelection(.enabled)
+                                    Spacer()
+                                }
+                                if field.id != report.fields.last?.id { Divider().opacity(0.4) }
+                            }
+                        }
+                        .padding(14)
+                        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(.separator.opacity(0.4)))
+                        ForEach(Array(report.warnings.enumerated()), id: \.offset) { _, warning in
+                            Label(language.text(warning), systemImage: "exclamationmark.triangle.fill")
+                                .font(.callout).foregroundStyle(.orange).textSelection(.enabled)
+                        }
                         ForEach(Array(report.evidence.enumerated()), id: \.offset) { _, evidence in Text(evidence).font(.caption.monospaced()).textSelection(.enabled) }
                         ForEach(report.slices) { slice in
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(slice.path).font(.caption.monospaced()).textSelection(.enabled)
-                                Text(slice.architecture + " · " + language.text(slice.state))
+                                Text(slice.architecture + " · " + language.text(slice.state)).font(.callout.weight(.medium))
                                 if let cryptid = slice.cryptid { Text("cryptid=\(cryptid) · cryptoff=\(slice.cryptoff ?? 0) · cryptsize=\(slice.cryptsize ?? 0)").font(.caption).foregroundStyle(.secondary) }
-                            }.padding(10).frame(maxWidth: .infinity, alignment: .leading).background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+                            }
+                            .padding(10).frame(maxWidth: .infinity, alignment: .leading)
+                            .background(.background.secondary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(.separator.opacity(0.35)))
                         }
-                    } else { Text(language.text(model.inspecting ? "Reading metadata and protection markers…" : "Inspection cancelled. You can retry.")) }
+                    } else { Text(language.text(model.inspecting ? "Reading metadata and protection markers…" : "Inspection cancelled. You can retry.")).foregroundStyle(.secondary) }
                     DisclosureGroup(language.text("Task Log")) { Text(model.inspectionLog).font(.caption.monospaced()).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }
-            Button(language.text("Scan Again")) { model.inspectPackage() }.disabled(model.inspecting || model.busy)
+            HStack {
+                Button(language.text("Scan Again")) { model.inspectPackage() }.disabled(model.inspecting || model.busy)
+                Spacer()
+            }
         }.padding(24)
     }
 }
@@ -609,7 +733,7 @@ struct CreateView: View {
     @State private var password = ""
     @State private var confirmation = ""
     @State private var headers = true
-    @State private var volume = "0"
+    @State private var volume = "100"
     @State private var split = false
     @State private var volumeGiB = false
     @State private var recovery = 0
@@ -682,7 +806,11 @@ struct CreateView: View {
                             TextField(language.text("Volume size (maximum 4 GiB)"), text: $volume)
                             Picker("", selection: $volumeGiB) { Text("MiB").tag(false); Text("GiB").tag(true) }.frame(width: 100)
                         }
-                        Text(language.text("1 GiB = 1024 MiB. The final volume may be smaller. ZIP volumes use the 7-Zip split format.")).font(.caption)
+                        if (try? VolumeSize.mebibytes(volume, gibibytes: volumeGiB)) == nil {
+                            Label(language.text("Volume size must be positive and at most 4 GiB."), systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption).foregroundStyle(.orange)
+                        }
+                        Text(language.text("1 GiB = 1024 MiB. The final volume may be smaller. ZIP volumes use the 7-Zip split format.")).font(.caption).foregroundStyle(.secondary)
                     }
                     if options.format.isTar { Text(language.text("TAR preserves Unix modes and times. Passwords, split volumes, ACLs and extended attributes are not supported here.")).font(.caption) }
                     Toggle(language.text("Test After Archiving"), isOn: $options.testAfter)
@@ -692,6 +820,10 @@ struct CreateView: View {
                 Form {
                     SecureField(language.text("Password (optional)"), text: $password).disabled(options.format.isTar)
                     SecureField(language.text("Confirm password"), text: $confirmation).disabled(options.format.isTar)
+                    if password != confirmation {
+                        Label(language.text("Confirm password"), systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption).foregroundStyle(.orange)
+                    }
                     Toggle(language.text("Encrypt file names"), isOn: $headers).disabled(password.isEmpty || options.format == .zip)
                     Text(language.text("ZIP uses AES-256 but cannot encrypt filenames; some system extractors do not support it. RAR5 / 7z support filename encryption.")).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     Picker(language.text("Recovery record"), selection: $recovery) {
@@ -745,59 +877,73 @@ struct SettingsView: View {
     @EnvironmentObject var model: Model
     @EnvironmentObject var language: AppLanguage
     var body: some View {
-        Form {
-            ArchiveThemePicker()
-            Picker(language.text("Appearance"), selection: $model.appearance) {
-                Text(language.text("System Default")).tag("system")
-                Text(language.text("Light")).tag("light")
-                Text(language.text("Dark")).tag("dark")
-            }
-            Picker(language.text("Language"), selection: $language.selected) {
-                Text(language.text("System Default")).tag("system")
-                ForEach(language.packs) { pack in Text(pack.name).tag(pack.id) }
-            }
-            HStack {
-                Button(language.text("Import Language Pack…")) { language.importPack() }
-                Button(language.text("Localization Demo")) { language.showDemo() }
-            }
-            Text(language.text("Language packs contain text only; missing entries fall back to English. System dialogs and raw CLI logs may use the system or tool language.")).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            Divider()
-            Text(language.text("Extraction settings")).font(.headline)
-            Toggle(language.text("Create a new subfolder (random name)"), isOn: $model.extractionNewFolder)
-            Toggle(language.text("Use extraction staging"), isOn: $model.extractionUseStaging)
-            Text(language.text("Both options are off by default. Direct extraction asks before replacing files; replaced originals are kept as backups.")).font(.caption).foregroundStyle(.secondary)
-            Picker(language.text("Memory Usage"), selection: $model.memoryMode) {
-                ForEach(MemoryMode.allCases, id: \.self) { Text(language.text($0.rawValue)).tag($0) }
-            }
-            Text(language.text("Budgets are ceilings, not preallocated RAM. Critical memory pressure or low disk space stops the task safely.")).font(.caption).foregroundStyle(.secondary)
-            Text(language.text("Archive Engines")).font(.title2)
-            Text(language.text("7-Zip is included for browsing, extraction and testing. RAR creation and recovery require a separately licensed RARLAB tool.")).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            HStack {
-                Text(model.sevenZip.isEmpty ? language.text("Using the built-in extraction engine") : language.text("Using a custom extraction engine"))
-                Button(language.text("Check Engine")) { model.check(model.resolvedSevenZip) }
-                Button(language.text("Use Built-in")) { model.sevenZip = ""; model.savePaths() }
-            }
-            pathRow(language.text("RAR (creation and recovery)"), path: $model.rar)
-            HStack {
-                Link(language.text("Download RAR for macOS…"), destination: URL(string: "https://www.rarlab.com/download.htm")!)
-                Link(language.text("RAR License"), destination: URL(string: "https://www.rarlab.com/license.htm")!)
-            }
-            Text(language.text("Choose macOS ARM (Apple Silicon) or x64 (Intel) on the download page. Unpack it, then select the rar executable above.")).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            pathRow(language.text("Optional custom 7zz path (blank = built-in)"), path: $model.sevenZip)
-            Button(language.text("Third-party Licenses & Source")) { if let url = Bundle.main.resourceURL?.appendingPathComponent("ThirdParty") { NSWorkspace.shared.open(url) } }
-            Text(language.text(model.status)).font(.caption)
-            Link(language.text("RARLAB Downloads & License"), destination: URL(string: "https://www.rarlab.com/download.htm")!)
-        }.padding(24).frame(width: 700).disabled(model.busy).onDisappear { model.savePaths() }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                Form {
+                    Section(language.text("Appearance")) {
+                        ArchiveThemePicker()
+                        Picker(language.text("Appearance"), selection: $model.appearance) {
+                            Text(language.text("System Default")).tag("system")
+                            Text(language.text("Light")).tag("light")
+                            Text(language.text("Dark")).tag("dark")
+                        }
+                        Picker(language.text("Language"), selection: $language.selected) {
+                            Text(language.text("System Default")).tag("system")
+                            ForEach(language.packs) { pack in Text(pack.name).tag(pack.id) }
+                        }
+                        HStack {
+                            Button(language.text("Import Language Pack…")) { language.importPack() }
+                            Button(language.text("Localization Demo")) { language.showDemo() }
+                        }
+                        Text(language.text("Language packs contain text only; missing entries fall back to English. System dialogs and raw CLI logs may use the system or tool language.")).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                    Section(language.text("Extraction settings")) {
+                        Toggle(language.text("Create a new subfolder (random name)"), isOn: $model.extractionNewFolder)
+                        Toggle(language.text("Use extraction staging"), isOn: $model.extractionUseStaging)
+                        Text(language.text("Both options are off by default. Direct extraction asks before replacing files; replaced originals are kept as backups.")).font(.caption).foregroundStyle(.secondary)
+                        Picker(language.text("Memory Usage"), selection: $model.memoryMode) {
+                            ForEach(MemoryMode.allCases, id: \.self) { Text(language.text($0.rawValue)).tag($0) }
+                        }
+                        Text(language.text("Budgets are ceilings, not preallocated RAM. Critical memory pressure or low disk space stops the task safely.")).font(.caption).foregroundStyle(.secondary)
+                    }
+                    Section(language.text("Archive Engines")) {
+                        Text(language.text("7-Zip is included for browsing, extraction and testing. RAR creation and recovery require a separately licensed RARLAB tool.")).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        HStack(spacing: 10) {
+                            Label(model.sevenZip.isEmpty ? language.text("Using the built-in extraction engine") : language.text("Using a custom extraction engine"), systemImage: "checkmark.seal.fill")
+                                .foregroundStyle(.green)
+                            Spacer()
+                            Button(language.text("Check Engine")) { model.check(model.resolvedSevenZip) }
+                            Button(language.text("Use Built-in")) { model.sevenZip = ""; model.savePaths() }.disabled(model.sevenZip.isEmpty)
+                        }
+                        pathRow(language.text("RAR (creation and recovery)"), path: $model.rar, optional: false)
+                        HStack {
+                            Link(language.text("Download RAR for macOS…"), destination: URL(string: "https://www.rarlab.com/download.htm")!)
+                            Link(language.text("RAR License"), destination: URL(string: "https://www.rarlab.com/license.htm")!)
+                        }
+                        Text(language.text("Choose macOS ARM (Apple Silicon) or x64 (Intel) on the download page. Unpack it, then select the rar executable above.")).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        pathRow(language.text("Optional custom 7zz path (blank = built-in)"), path: $model.sevenZip, optional: true)
+                        HStack {
+                            Button(language.text("Third-party Licenses & Source")) { if let url = Bundle.main.resourceURL?.appendingPathComponent("ThirdParty") { NSWorkspace.shared.open(url) } }
+                            Spacer()
+                            Text(language.text(model.status)).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .formStyle(.grouped)
+            }.padding(12)
+        }
+        .frame(width: 700, height: 640).disabled(model.busy).onDisappear { model.savePaths() }
         .alert(language.text("Operation Unsuccessful"), isPresented: Binding(get: { language.importError != nil }, set: { if !$0 { language.importError = nil } })) { Button("OK") { language.importError = nil } } message: { Text(language.importError ?? "") }
     }
-    func pathRow(_ title: String, path: Binding<String>) -> some View {
-        VStack(alignment: .leading) {
+    func pathRow(_ title: String, path: Binding<String>, optional: Bool) -> some View {
+        let valid = (optional && path.wrappedValue.isEmpty) || FileManager.default.isExecutableFile(atPath: path.wrappedValue)
+        return VStack(alignment: .leading, spacing: 6) {
             Text(title)
             HStack {
                 TextField(language.text("Absolute path"), text: path).textFieldStyle(.roundedBorder)
                 Button(language.text("Choose…")) { let p = NSOpenPanel(); p.canChooseDirectories = false; if p.runModal() == .OK, let url = p.url { path.wrappedValue = url.path; model.savePaths() } }
-                Button(language.text("Check")) { model.check(path.wrappedValue) }
-                Image(systemName: FileManager.default.isExecutableFile(atPath: path.wrappedValue) ? "checkmark.circle.fill" : "exclamationmark.circle").foregroundStyle(FileManager.default.isExecutableFile(atPath: path.wrappedValue) ? .green : .orange)
+                Button(language.text("Check")) { model.check(optional && path.wrappedValue.isEmpty ? model.resolvedSevenZip : path.wrappedValue) }
+                Image(systemName: valid ? "checkmark.circle.fill" : "exclamationmark.circle").foregroundStyle(valid ? .green : .orange)
             }
         }
     }
