@@ -74,7 +74,7 @@ public struct CreationOptions: Codable, Equatable {
 
 /// A virtual directory tree; some archives omit explicit directory entries.
 public enum ArchiveBrowser {
-    public static func children(_ entries: [ArchiveEntry], directory: String, filter: String = "") -> [ArchiveEntry] {
+    public static func children(_ entries: [ArchiveEntry], directory: String, filter: String = "", sort: ArchiveSort = ArchiveSort(.path)) -> [ArchiveEntry] {
         let prefix = directory.isEmpty ? "" : directory + "/"
         var rows: [String: ArchiveEntry] = [:]
         for entry in entries where entry.path.hasPrefix(prefix) {
@@ -90,9 +90,13 @@ public enum ArchiveBrowser {
                 } else { rows[path] = entry }
             }
         }
-        return rows.values.sorted {
-            if $0.isDirectory != $1.isDirectory { return $0.isDirectory }
-            return $0.path.localizedStandardCompare($1.path) == .orderedAscending
+        do {
+            return try rows.values.sorted {
+                try Task.checkCancellation()
+                return sort.compare($0, $1) == .orderedAscending
+            }
+        } catch {
+            return []
         }
     }
 }
@@ -228,12 +232,22 @@ public enum ArchiveCommands {
         if recovery > 0 { args.append("-rr\(recovery)p") }
         return args + ["--", output.path] + inputs.map { "./" + $0.lastPathComponent }
     }
+    static func entry(path: String, fields: [String: String], hasLinkField: Bool) -> ArchiveEntry {
+        let attr = fields["Attributes"] ?? ""
+        let type = fields["Type"] ?? ""
+        let link = hasLinkField || type.lowercased().contains("link") || fields["Mode"]?.hasPrefix("l") == true
+            || attr.split(separator: " ").contains { $0.count == 10 && $0.hasPrefix("l") }
+        return ArchiveEntry(path: path, size: fields["Size"] ?? "", modified: fields["mtime"] ?? fields["Modified"] ?? "",
+                            isDirectory: type == "Directory" || fields["Folder"] == "+" || attr.hasPrefix("D"),
+                            isLink: link, isEncrypted: fields["Encrypted"] == "+" || fields["Flags"]?.lowercased().contains("encrypted") == true)
+    }
     public static func parse(_ text: String, backend: Backend) -> [ArchiveEntry] {
         var entries: [ArchiveEntry] = [], fields: [String: String] = [:]
         func flush() {
             let key = backend == .rar ? "Name" : "Path"
             if let path = fields[key], !path.isEmpty, fields["Type"] != "RAR 5", fields["Type"] != "RAR 4", !(backend == .sevenZip && fields["Type"] != nil) {
-                entries.append(ArchiveEntry(path: path, size: fields["Size"] ?? "", modified: fields["mtime"] ?? fields["Modified"] ?? "", isDirectory: fields["Type"] == "Directory" || fields["Folder"] == "+" || (fields["Attributes"] ?? "").hasPrefix("D"), isLink: fields.contains(where: { $0.key.lowercased().contains("link") && !$0.value.isEmpty }) || (fields["Type"] ?? "").lowercased().contains("link") || (fields["Mode"] ?? "").hasPrefix("l") || (fields["Attributes"] ?? "").split(separator: " ").contains(where: { $0.count == 10 && $0.hasPrefix("l") }), isEncrypted: fields["Encrypted"] == "+" || (fields["Flags"] ?? "").lowercased().contains("encrypted")))
+                let link = fields.contains { $0.key.lowercased().contains("link") && !$0.value.isEmpty }
+                entries.append(entry(path: path, fields: fields, hasLinkField: link))
             }
             fields = [:]
         }

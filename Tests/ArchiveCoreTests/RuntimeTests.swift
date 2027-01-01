@@ -3,6 +3,129 @@ import Darwin
 @testable import ArchiveCore
 
 final class RuntimeTests: XCTestCase {
+    func testFinderExtractionsRespectExistingFilesAndOutputFolder() async throws {
+        guard let engine = ProcessInfo.processInfo.environment["ARCHIVEDESK_TEST_7ZZ"] else { throw XCTSkip("Engine not configured") }
+        let root = try temporary(); defer { try? FileManager.default.removeItem(at: root) }
+        let runner = CLIRunner()
+        let archive = root.appendingPathComponent("Sample.zip")
+        let old = root.appendingPathComponent("original.txt")
+        let fresh = root.appendingPathComponent("fresh.txt")
+        try Data("archived".utf8).write(to: old)
+        try Data("new".utf8).write(to: fresh)
+        let made = try await runner.run(executable: engine, arguments: ["a", "-tzip", archive.path, "original.txt", "fresh.txt"], directory: root) { _, _ in }
+        XCTAssertEqual(made.status, 0)
+        try Data("kept".utf8).write(to: old)
+        try FileManager.default.removeItem(at: fresh)
+        let parent = archive.deletingLastPathComponent()
+        for here in [true, false] {
+            let folder = try await BatchExtractor.extract(archive, parent: parent, engine: engine, runner: runner,
+                password: "", encoding: .auto, policy: .skip, conflict: { _ in XCTFail("Unexpected prompt"); return .cancel },
+                update: { _, _ in }, useStaging: true, extractHere: here)
+            XCTAssertEqual(folder.path, here ? parent.path : root.appendingPathComponent("Sample").path)
+            XCTAssertEqual(try String(contentsOf: folder.appendingPathComponent("original.txt"), encoding: .utf8), here ? "kept" : "archived")
+            XCTAssertEqual(try String(contentsOf: folder.appendingPathComponent("fresh.txt"), encoding: .utf8), "new")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: archive.path))
+        }
+        XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: root.path)), ["Sample.zip", "original.txt", "fresh.txt", "Sample"])
+    }
+    func testPhaseEstimateWaitsForSamplesAndResetsOnStallsAndRegressions() {
+        var estimate = PhaseEstimate()
+        XCTAssertNil(estimate.update(0, phase: "x", at: 1))
+        XCTAssertNil(estimate.update(0.1, phase: "x", at: 2))
+        XCTAssertEqual(estimate.update(0.25, phase: "x", at: 3), 6)
+        XCTAssertNil(estimate.update(0.1, phase: "x", at: 4))
+        XCTAssertNil(estimate.update(0.25, phase: "t", at: 7))
+        XCTAssertEqual(estimate.update(0.5, phase: "t", at: 10), 6)
+        XCTAssertTrue(estimate.isStale(at: 26))
+        XCTAssertNil(estimate.update(0.75, phase: "t", at: 26))
+        XCTAssertNil(estimate.update(1, phase: "t", at: 30))
+    }
+    func testBatchRetryPreservesPreviousSuccessAndIsolatesDiagnostics() async {
+        let base = FileManager.default.temporaryDirectory
+        let jobs = ["bad.zip", "good.zip", "cancel.zip"].map { BatchArchive(source: base.appendingPathComponent($0)) }
+        let log = BatchDiagnostic()
+        var results = await BatchArchives.execute(jobs, process: { job in
+            if job.id == jobs[0].id {
+                log.capture(String(repeating: "x", count: 8192) + "\n 20%\rERROR: invalid archive")
+                throw ArchiveError.invalid("Test failure")
+            }
+            log.capture("Next job")
+            if job.id == jobs[2].id { throw CancellationError() }
+            return base
+        }, diagnostics: { log.text }, update: { _ in })
+        var counts = BatchCounts(total: jobs.count)
+        for job in results { counts.record(job.state) }
+        XCTAssertEqual([counts.total, counts.completed, counts.failed, counts.cancelled, counts.finished], [3,1,1,1,3])
+        XCTAssertTrue(results[0].diagnostics.hasSuffix("ERROR: invalid archive"))
+        XCTAssertFalse(results[0].diagnostics.contains("20%"))
+        XCTAssertLessThanOrEqual(results[0].diagnostics.utf8.count, 2048)
+        XCTAssertTrue(results[1].diagnostics.isEmpty)
+        let retry = BatchArchives.prepare(&results, failedOnly: true)
+        XCTAssertEqual(retry.map(\.source), [jobs[0].source])
+        XCTAssertEqual(results.map(\.state), ["queued", "completed", "cancelled"])
+        XCTAssertTrue(results[0].diagnostics.isEmpty)
+        XCTAssertEqual(results[1].destination, base)
+        XCTAssertEqual(results[1].id, jobs[1].id)
+        XCTAssertNotEqual(results[0].id, jobs[0].id)
+    }
+    func testPauseResumeAndCancelOwnedEngineOnly() async throws {
+        let root = try temporary(); defer { try? FileManager.default.removeItem(at: root) }
+        let helper = root.appendingPathComponent("controlled-test-helper")
+        try Data("#!/bin/sh\nsleep 0.2\necho finished\n".utf8).write(to: helper)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: helper.path)
+        let runner = CLIRunner()
+        var previous: UUID?
+        for shouldCancel in [false, true] {
+            let started = expectation(description: "paused")
+            var active: UUID?
+            runner.observe = { snapshot in
+                guard snapshot.state == .running, active == nil else { return }
+                active = snapshot.id
+                if let previous { XCTAssertFalse(runner.setPaused(true, for: previous)) }
+                XCTAssertTrue(runner.canPause(snapshot.id))
+                XCTAssertTrue(runner.setPaused(true, for: snapshot.id))
+                started.fulfill()
+            }
+            let job = Task { try await runner.run(executable: helper.path, arguments: ["x"]) { _, _ in } }
+            defer { job.cancel() }
+            await fulfillment(of: [started], timeout: 3)
+            let id = try XCTUnwrap(active)
+            try await Task.sleep(nanoseconds: 350_000_000)
+            XCTAssertTrue(runner.canPause(id))
+            if shouldCancel { job.cancel() } else { XCTAssertTrue(runner.setPaused(false, for: id)) }
+            let result = try await job.value
+            XCTAssertEqual(result.cancelled, shouldCancel)
+            if !shouldCancel { XCTAssertEqual(result.stdout, "finished\n") }
+            XCTAssertFalse(runner.setPaused(true, for: id))
+            previous = id
+        }
+        runner.observe = { snapshot in
+            if snapshot.state == .running { XCTAssertFalse(runner.setPaused(true, for: snapshot.id)) }
+        }
+        _ = try await runner.run(executable: "/usr/bin/true", arguments: ["l"]) { _, _ in }
+        runner.observe = nil
+    }
+
+    func testEncodedZIPReportsProgressWithoutChangingOutput() async throws {
+        guard let engine = ProcessInfo.processInfo.environment["ARCHIVEDESK_TEST_7ZZ"],
+              ProcessInfo.processInfo.environment["ARCHIVEDESK_TEST_ZIP_HELPER"] != nil else { throw XCTSkip("Set ZIP helper and 7zz.") }
+        let root = try temporary(); defer { try? FileManager.default.removeItem(at: root) }
+        let input = root.appendingPathComponent("input.bin"), archive = root.appendingPathComponent("manual.zip")
+        let bytes = Data(repeating: 7, count: 1024 * 1024)
+        try bytes.write(to: input)
+        let runner = CLIRunner()
+        let created = try await runner.run(executable: engine, arguments: ["a", "-tzip", archive.path, input.lastPathComponent], directory: root) { _, _ in }
+        XCTAssertEqual(created.status, 0)
+        for staging in [false, true] {
+            var terminal: ArchiveTaskSnapshot?
+            runner.observe = { if $0.operation == "x" && $0.state == .completed { terminal = $0 } }
+            let destination = root.appendingPathComponent(staging ? "staged" : "direct")
+            try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
+            let folder = try await BatchExtractor.extract(archive, parent: destination, engine: engine, runner: runner, password: "", encoding: .cp437, policy: .skip, conflict: { _ in .skip }, update: { _, _ in }, useStaging: staging)
+            XCTAssertEqual(terminal?.fraction, 1)
+            XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent(input.lastPathComponent)), bytes)
+        }
+    }
     func testExtractionTotalsUseOnlyTerminalSummary() {
         let earlier = Data("Everything is Ok\n\nFiles: 900\nSize: 900\nCompressed: 100\n".utf8)
         let prefix = earlier + Data(repeating: 65, count: 600_000)

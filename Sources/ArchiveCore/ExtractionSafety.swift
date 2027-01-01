@@ -10,50 +10,154 @@ public enum ExtractionStaging {
         try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         return stage
     }
+
+    public static func extract(_ archive: URL, entries: [ArchiveEntry], compressedBytes: UInt64 = 0,
+                               stage: URL, destination: URL, selected: [String], engine: String,
+                               password: String, encoding: ZIPNameEncoding, runner: CLIRunner,
+                               update: @escaping (String, String) -> Void) async throws {
+        let plan = try ExtractionPlan(entries, compressedBytes: compressedBytes, selected: selected)
+        try ExtractionMerger.checkDirectory(stage)
+        try DiskSpace.requireStaging(plan.bytes, stage: stage, destination: destination)
+        var lists = ArchivePathLists()
+        defer { lists.cleanup() }
+        let args = try lists.extractionArguments(archive, destination: stage, selected: plan.selection,
+                                                 password: password, encoding: encoding)
+        let result = try await runner.run(executable: engine, arguments: args, password: password,
+                                          diskGuard: stage, expectedOutputBytes: plan.bytes, update: update)
+        if result.cancelled || Task.isCancelled { throw CancellationError() }
+        guard result.status == 0 else { throw ArchiveError.invalid("Extraction failed. Check the task log. The destination was not changed.") }
+    }
 }
 
-/// Direct extraction. Conflicts are decided before any output changes.
-/// Replaced originals are renamed to backups on the destination volume.
-/// Failed decodes deliberately retain their outputs and report that they may be incomplete.
-public enum DirectExtractor {
-    private static func writeList(_ paths: Set<String>, to url: URL) throws {
+private struct ExtractionPlan {
+    let selection: Set<String>
+    let rows: [ArchiveEntry]
+    let bytes: UInt64
+
+    init(_ entries: [ArchiveEntry], compressedBytes: UInt64, selected: [String]) throws {
+        let total = try ExtractionSafety.validate(entries, compressedBytes: compressedBytes)
+        selection = try ArchiveSelection.paths(selected)
+        rows = try ArchiveSelection.match(entries, selection: selection)
+        guard !rows.isEmpty else { throw ArchiveError.invalid("No matching archive entries.") }
+        // All sizes and their sum were checked above, including unselected rows.
+        bytes = selection.isEmpty ? total : rows.reduce(0) { $0 + ($1.isDirectory ? 0 : UInt64($1.size) ?? 0) }
+    }
+}
+
+enum ArchiveSelection {
+    static func paths(_ selected: [String]) throws -> Set<String> {
+        if let unsafe = selected.first(where: { !ArchiveCommands.safePath($0) }) {
+            throw ArchiveError.details("Unsafe archive path: {0}", [unsafe])
+        }
+        return Set(selected.map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "/")) })
+    }
+
+    /// Walk each entry's parents so a selected virtual folder need not have a directory record.
+    static func match(_ entries: [ArchiveEntry], selection: Set<String>) throws -> [ArchiveEntry] {
+        guard !selection.isEmpty else { return entries }
+        var missing = selection
+        let rows = try entries.filter { row in
+            try Task.checkCancellation()
+            var path = row.path[...]
+            if path.last == "/" { path = path.dropLast() }
+            var matched = false
+            while !path.isEmpty {
+                let key = String(path)
+                if selection.contains(key) { missing.remove(key); matched = true }
+                guard let slash = path.lastIndex(of: "/") else { break }
+                path = path[..<slash]
+            }
+            return matched
+        }
+        guard missing.isEmpty else { throw ArchiveError.invalid("No matching archive entries.") }
+        return rows
+    }
+}
+
+/// Owns per-command path lists only until the child exits, including cancellation and launch failure.
+struct ArchivePathLists {
+    private var folder: URL?
+
+    func cleanup() {
+        if let folder { try? FileManager.default.removeItem(at: folder) }
+    }
+
+    private mutating func writeList<S: Sequence>(_ paths: S, name: String, nulTerminated: Bool = false) throws -> String where S.Element == String {
+        let fm = FileManager.default
+        let directory = folder ?? fm.temporaryDirectory.appendingPathComponent("ArchiveDesk-selection-" + UUID().uuidString)
+        if folder == nil {
+            try fm.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            folder = directory
+        }
+        let url = directory.appendingPathComponent(name)
         let fd = Darwin.open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         var buffer = Data()
         for path in paths {
             try Task.checkCancellation()
-            // 7zz removes the outer quotes after trimming the list-file line.
-            // This preserves literal quotes, a leading BOM and surrounding spaces.
-            buffer.append(34); buffer.append(contentsOf: path.utf8); buffer.append(contentsOf: [34, 10])
+            // bsdtar reads NUL-terminated operands. 7zz and RAR strip the outer
+            // quotes, preserving spaces, literal quotes and a leading BOM.
+            if nulTerminated {
+                buffer.append(contentsOf: path.utf8); buffer.append(0)
+            } else {
+                buffer.append(34); buffer.append(contentsOf: path.utf8); buffer.append(contentsOf: [34, 10])
+            }
             if buffer.count >= 65_536 {
                 try handle.write(contentsOf: buffer); buffer.removeAll(keepingCapacity: true)
             }
         }
         try handle.write(contentsOf: buffer)
         try handle.close()
+        return url.path
     }
 
-    public static func extract(_ archive: URL, entries: [ArchiveEntry], destination: URL, selected: [String], engine: String, password: String, encoding: ZIPNameEncoding, runner: CLIRunner, update: @escaping (String, String) -> Void, conflict: (String) async -> ConflictChoice = { _ in .skip }) async throws -> ExtractionReport {
-        let totalBytes = try ExtractionSafety.validate(entries)
+    mutating func extractionArguments(_ archive: URL, destination: URL, selected: Set<String>, skipped: Set<String> = [],
+                                      password: String, encoding: ZIPNameEncoding) throws -> [String] {
+        var arguments = try ArchiveCommands.extract(archive, destination: destination, selected: [], password: password, using: .sevenZip, encoding: encoding)
+        var switches = ["-spd"]
+        if !selected.isEmpty || !skipped.isEmpty { switches.append("-scsUTF-8") }
+        if !selected.isEmpty { switches.append("-i@" + (try writeList(selected, name: "include"))) }
+        if !skipped.isEmpty { switches.append("-x@" + (try writeList(skipped, name: "exclude"))) }
+        arguments.insert(contentsOf: switches, at: 1)
+        return arguments
+    }
+
+    /// Keep small commands unchanged. For large commands leave plenty of room for
+    /// environment, pointer tables and fixed switches under macOS ARG_MAX.
+    static func run(_ arguments: [String], operandCount: Int, format: CreationFormat,
+                    execute: ([String]) async throws -> CLIResult) async throws -> CLIResult {
+        guard operandCount > 0, arguments.reduce(0, { $0 + $1.utf8.count + 1 + MemoryLayout<Int>.size }) > 128 * 1024 else {
+            return try await execute(arguments)
+        }
+        var lists = ArchivePathLists()
+        defer { lists.cleanup() }
+        let path = try lists.writeList(arguments.suffix(operandCount), name: "files", nulTerminated: format.isTar)
+        var command = Array(arguments.dropLast(operandCount))
+        if format.isTar {
+            // The bsdtar command ends with -- followed by the source names.
+            if command.last == "--" { command.removeLast() }
+            command += ["--null", "-T", path]
+        } else if format == .rar {
+            command.insert("-scfl", at: 1)
+            command.append("@" + path)
+        } else {
+            command.insert(contentsOf: ["-scsUTF-8", "-i@" + path], at: 1)
+        }
+        return try await execute(command)
+    }
+}
+
+/// Direct extraction. Conflicts are decided before any output changes.
+/// Replaced originals are renamed to backups on the destination volume.
+/// Failed decodes deliberately retain their outputs and report that they may be incomplete.
+public enum DirectExtractor {
+    public static func extract(_ archive: URL, entries: [ArchiveEntry], compressedBytes: UInt64 = 0, destination: URL, selected: [String], engine: String, password: String, encoding: ZIPNameEncoding, runner: CLIRunner, passwordErrors: Bool = false, update: @escaping (String, String) -> Void, conflict: (String) async -> ConflictChoice = { _ in .skip }) async throws -> ExtractionReport {
+        let plan = try ExtractionPlan(entries, compressedBytes: compressedBytes, selected: selected)
         try ExtractionMerger.checkDirectory(destination)
-        if let unsafe = selected.first(where: { !ArchiveCommands.safePath($0) }) {
-            throw ArchiveError.details("Unsafe archive path: {0}", [unsafe])
-        }
-        let selection = Set(selected.map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "/")) })
-        let rows = selection.isEmpty ? entries : entries.filter { row in
-            var path = row.path[...]
-            if path.last == "/" { path = path.dropLast() }
-            while !selection.contains(String(path)) {
-                guard let slash = path.lastIndex(of: "/") else { return false }
-                path = path[..<slash]
-            }
-            return true
-        }
-        guard !rows.isEmpty else { throw ArchiveError.invalid("No matching archive entries.") }
-        let bytes = selection.isEmpty ? totalBytes : try ExtractionSafety.validate(rows)
+        let rows = plan.rows, bytes = plan.bytes
+        if passwordErrors && password.isEmpty && rows.contains(where: \.isEncrypted) { throw FileExportPasswordError.required }
         var plannedBytes = bytes
-        let fm = FileManager.default
         var skipped = Set<String>()
         var replacements: [(URL, stat)] = []
         var replaceAll = false
@@ -95,22 +199,10 @@ public enum DirectExtractor {
             report.skipped = skipped.count; return report
         }
         try DiskSpace.require(plannedBytes, at: destination)
-        var arguments = try ArchiveCommands.extract(archive, destination: destination, selected: [], password: password, using: .sevenZip, encoding: encoding)
-        arguments.insert("-spd", at: 1)
-        var listFolder: URL?
-        defer { if let listFolder { try? fm.removeItem(at: listFolder) } }
-        if !selection.isEmpty || !skipped.isEmpty {
-            let folder = fm.temporaryDirectory.appendingPathComponent("ArchiveDesk-selection-" + UUID().uuidString)
-            try fm.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-            listFolder = folder
-            var switches = ["-scsUTF-8"]
-            for (paths, flag, name) in [(selection, "-i@", "include"), (skipped, "-x@", "exclude")] where !paths.isEmpty {
-                let list = folder.appendingPathComponent(name)
-                try writeList(paths, to: list)
-                switches.append(flag + list.path)
-            }
-            arguments.insert(contentsOf: switches, at: 1)
-        }
+        var lists = ArchivePathLists()
+        defer { lists.cleanup() }
+        let arguments = try lists.extractionArguments(archive, destination: destination, selected: plan.selection, skipped: skipped,
+                                                       password: password, encoding: encoding)
         var backups: [(target: URL, saved: URL)] = []
         let result: CLIResult
         do {
@@ -120,7 +212,7 @@ public enum DirectExtractor {
                 try ExtractionSafety.moveOriginal(target, matching: original, to: saved)
                 backups.append((target, saved))
             }
-            result = try await runner.run(executable: engine, arguments: arguments, password: password, diskGuard: destination, update: update)
+            result = try await runner.run(executable: engine, arguments: arguments, password: password, diskGuard: destination, expectedOutputBytes: plannedBytes, update: update)
         } catch {
             for (target, saved) in backups.reversed() {
                 // If another writer has claimed the name, leave the backup intact.
@@ -129,6 +221,9 @@ public enum DirectExtractor {
             throw error
         }
         if result.cancelled || Task.isCancelled { throw CancellationError() }
+        if passwordErrors && FileExportPasswordError.isPasswordFailure(result) {
+            throw password.isEmpty ? FileExportPasswordError.required : FileExportPasswordError.incorrect
+        }
         guard result.status == 0 else { throw ArchiveError.invalid("Direct extraction failed. Incomplete files may remain in the destination. Check the task log.") }
         guard let totals = result.extractionTotals, totals.files <= plannedCount, totals.bytes <= plannedBytes,
               totals.files != plannedCount || totals.bytes == plannedBytes else {
@@ -188,6 +283,7 @@ public enum ExtractionSafety {
         var names = Set<String>(), files = Set<String>(), total: UInt64 = 0
         var components: [String: Data] = [:]
         for item in entries {
+            try Task.checkCancellation()
             let parts = item.path.split(separator: "/", omittingEmptySubsequences: false)
             guard ArchiveCommands.safePath(item.path), !item.path.contains("\\"), !item.isLink,
                   !parts.contains("."), !parts.dropLast().contains(""), parts.count <= 128,
@@ -211,6 +307,7 @@ public enum ExtractionSafety {
             }
         }
         for name in names {
+            try Task.checkCancellation()
             var path = (name as NSString).deletingLastPathComponent
             while !path.isEmpty {
                 guard !files.contains(path) else { throw ArchiveError.invalid("A file conflicts with an archive directory.") }
@@ -221,6 +318,38 @@ public enum ExtractionSafety {
             throw ArchiveError.invalid("Compression ratio is unusually high. This archive may be a decompression bomb.")
         }
         return total
+    }
+
+    /// Newly created, single-volume archives are staged beside their destination.
+    /// Flush their contents before the exclusive rename, avoiding a second full copy.
+    static func publishNewArchive(_ source: URL, to target: URL, progress: (UInt64, UInt64) -> Void) throws {
+        try Task.checkCancellation()
+        try ExtractionMerger.checkDirectory(source.deletingLastPathComponent())
+        try ExtractionMerger.checkDirectory(target.deletingLastPathComponent())
+        let fd = Darwin.open(source.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1,
+              info.st_size >= 0 else { throw ArchiveError.invalid("Links and special files cannot be exported.") }
+        if info.st_mode & 0o7000 != 0, fchmod(fd, info.st_mode & 0o777) != 0 { throw POSIXError(.EIO) }
+        guard fsync(fd) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        try Task.checkCancellation()
+        try ExtractionMerger.checkDirectory(target.deletingLastPathComponent())
+        guard let current = try inspect(source), current.st_dev == info.st_dev, current.st_ino == info.st_ino,
+              current.st_size == info.st_size, current.st_nlink == 1 else {
+            throw ArchiveError.invalid("The archive changed during editing. Nothing was replaced.")
+        }
+        if renamex_np(source.path, target.path, UInt32(RENAME_EXCL)) != 0 {
+            let code = errno
+            guard code == EXDEV || code == ENOTSUP || code == EINVAL else {
+                throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+            }
+            // Filesystems without exclusive rename must never fall back to overwriting.
+            _ = try copyVerifiedFile(source, to: target, replacing: false, progress: progress)
+            return
+        }
+        progress(UInt64(info.st_size), UInt64(info.st_size))
     }
 
     /// Copy into a private sibling and publish only after the whole file is durable.

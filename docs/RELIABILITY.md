@@ -47,7 +47,7 @@ Directory/filter rows are prepared off the main thread and presented in pages of
 
 1. Finish a unified operation-level task coordinator and disk-backed progressive index; injectable resource-pressure tests; constrained safe symlink restoration and descriptor-relative extraction.
 2. Legacy ZIP filename encoding selection with real CP437/GB18030/CP932/Big5/EUC-KR fixtures; no untested selector that silently fails. Broader TAR creation (TAR, tar.gz/xz/zst), existing tar/ISO extraction regression matrix, RAR4 fixtures and large archive stress testing.
-3. Complete Apply to All conflict UI, Quick Look, archive comments and repair workflow, Finder actions and task queue. SHA-256/MD5 tools remain secondary to WinRAR-style workflows.
-4. ACL/xattr/resource forks, additional package inspectors, Pause/Resume and measured tuning. No Metal/GPU extraction work.
+3. Expand integration coverage for Finder services, multi-window sessions, Quick Look, conflict decisions and batch retries. See the [beta 9 validation notes](../VALIDATION.md) for tested cases.
+4. ACL/xattr/resource forks, additional package inspectors and measured tuning. Engine processes can pause and resume within the current session. Restartable extraction is still out of scope.
 
 References: [Apple Process documentation](https://developer.apple.com/documentation/foundation/process), Darwin SDK `spawn.h` / `libproc.h`, and the bundled official 7-Zip manual `cmdline/switches/method.htm` (memory limits and threads).

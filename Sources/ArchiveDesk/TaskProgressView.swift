@@ -41,7 +41,7 @@ struct TaskProgressView: View {
     @EnvironmentObject var model: Model
     @EnvironmentObject var language: AppLanguage
     private var stateIcon: String {
-        if model.busy { return model.cancellingTask ? "pause.circle" : "waveform.path.ecg" }
+        if model.busy { return model.pausedTask ? "pause.circle" : model.cancellingTask ? "stop.circle" : "waveform.path.ecg" }
         switch model.taskResult {
         case "completed": return "checkmark.circle.fill"
         case "failed": return "exclamationmark.triangle.fill"
@@ -74,12 +74,15 @@ struct TaskProgressView: View {
                             .accessibilityHidden(true)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(language.text(model.taskTitle)).font(.title2.weight(.semibold))
-                            Text(language.text(model.busy ? (model.cancellingTask ? "Cancelling…" : "running") : model.taskResult))
+                            Text(language.text(model.busy ? (model.cancellingTask ? "Cancelling…" : model.pausedTask ? "Paused" : "running") : model.taskResult))
                                 .font(.subheadline).foregroundStyle(.secondary)
                         }
                     }
                     if let statusDetail {
                         Text(statusDetail).font(.callout).textSelection(.enabled)
+                    }
+                    if model.batchCounts.total > 0 {
+                        BatchProgressSummary(counts: model.batchCounts)
                     }
                     TaskMetricsView(detailed: true)
                     if !model.busy {
@@ -87,7 +90,7 @@ struct TaskProgressView: View {
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     if !model.busy && model.taskResult == "failed" {
-                        Text(language.text(model.error ?? model.stderr))
+                        Text(verbatim: model.lastBatchFailure ?? language.text(model.error ?? model.stderr))
                             .font(.caption.monospaced()).textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
@@ -99,6 +102,7 @@ struct TaskProgressView: View {
                 if model.busy {
                     Button(language.text(model.cancellingTask ? "Cancelling…" : model.queueRunning ? "Cancel entire queue" : "Cancel Task")) { model.cancelCurrentTask() }
                         .disabled(model.cancellingTask)
+                    TaskPauseButton()
                 }
                 Spacer()
                 Button(language.text(model.busy ? "Hide progress" : "Close")) { model.hideTaskProgress() }
@@ -107,6 +111,33 @@ struct TaskProgressView: View {
             }.padding(.horizontal, 20).padding(.vertical, 12)
         }
         .archiveTheme(miku: model.usesMikuTheme).preferredColorScheme(model.colorScheme).environment(\.locale, language.locale)
+    }
+}
+
+struct TaskPauseButton: View {
+    @EnvironmentObject var model: Model
+    @EnvironmentObject var language: AppLanguage
+    var body: some View {
+        if let id = model.engineTask?.id, model.canPauseTask {
+            Button(language.text(model.pausedTask ? "Resume" : "Pause")) { model.toggleTaskPause(for: id) }
+                .help(language.text("Pause the current engine phase. Resume from Task progress."))
+        }
+    }
+}
+
+struct BatchProgressSummary: View {
+    @EnvironmentObject var language: AppLanguage
+    let counts: BatchCounts
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(language.text("Completed: {0} · Failed: {1} · Cancelled: {2} · Total: {3}",
+                               String(counts.completed), String(counts.failed), String(counts.cancelled), String(counts.total)))
+                .font(.caption).monospacedDigit()
+            if counts.total > 0 && counts.finished < counts.total {
+                ProgressView(value: Double(counts.finished), total: Double(counts.total))
+                    .accessibilityLabel(language.text("Batch extraction queue"))
+            }
+        }
     }
 }
 
@@ -128,22 +159,33 @@ struct TaskMetricsView: View {
     private var explanation: String {
         language.text("CPU capacity: our share of all logical cores (0–100%). Process CPU: Activity Monitor scale, may exceed 100%. Both include ArchiveDesk + active engine, not other apps. RAM/I/O use the same scope; cached reads may be zero. — means unavailable.")
     }
+    private func duration(_ seconds: Int) -> String {
+        if seconds >= 3600 {
+            return String(format: "%d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60)
+        }
+        return String(format: "%02d:%02d", seconds / 60, seconds % 60)
+    }
     var body: some View {
         let sample = model.resourceSample
         let progress = model.busy ? model.progress : model.lastPhaseProgress
-        let elapsed = Int(model.busy ? sample.elapsed : model.taskElapsed)
+        let elapsed = !model.busy && model.taskElapsed < 1
+            ? "\(max(1, Int((model.taskElapsed * 1000).rounded()))) ms"
+            : duration(Int(model.busy ? sample.elapsed : model.taskElapsed))
         VStack(alignment: .leading, spacing: detailed ? 12 : 8) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Text(model.busy ? language.text(model.taskPhase) : language.text("Last phase: {0}", language.text(model.taskPhase)))
+                Text(model.busy ? language.text(model.pausedTask ? "Paused" : model.taskPhase) :
+                     model.taskResult == "completed" ? language.text("completed") :
+                     language.text("Last phase: {0}", language.text(model.taskPhase)))
                     .font(.headline)
                 Spacer()
-                Text(language.text("Elapsed: {0}", String(format: "%02d:%02d", elapsed / 60, elapsed % 60)))
+                Text(language.text("Elapsed: {0}", elapsed))
                     .font(.caption).foregroundStyle(.secondary)
                 if let progress {
                     Text(progress.formatted(.percent.precision(.fractionLength(0)).locale(language.locale)))
                         .font(.system(detailed ? .title2 : .headline, design: .rounded, weight: .semibold))
                 }
                 if !detailed {
+                    if model.pausedTask { TaskPauseButton() }
                     Button { showResourceDetails.toggle() } label: {
                         Image(systemName: "info.circle")
                     }
@@ -162,6 +204,10 @@ struct TaskMetricsView: View {
                 ProgressView().progressViewStyle(.linear).accessibilityLabel(language.text("Indeterminate"))
             } else {
                 Text(language.text("The engine did not report a final percentage.")).font(.caption).foregroundStyle(.secondary)
+            }
+            if model.busy, !model.cancellingTask, !model.pausedTask, let remaining = model.estimatedPhaseSeconds {
+                Text(language.text("Estimated time left in this phase: {0}", duration(remaining)))
+                    .font(.caption).foregroundStyle(.secondary)
             }
             if !model.currentTaskFile.isEmpty {
                 Text(model.currentTaskFile).font(.caption).foregroundStyle(.secondary)

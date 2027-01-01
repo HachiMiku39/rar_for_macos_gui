@@ -6,27 +6,66 @@ import ArchiveCore
 #endif
 
 @MainActor final class Model: ObservableObject {
+    weak var hostWindow: NSWindow?
+    enum FinderDestination { case here, namedFolder }
+    @Published var finderDestination: FinderDestination?
+    func receiveFinderArchives(_ urls: [URL], destination: FinderDestination) {
+        guard !busy, let first = urls.first else { return }
+        let parent = first.deletingLastPathComponent().standardizedFileURL
+        guard urls.allSatisfy({ $0.isFileURL && ArchiveVolumes.recognizes($0) &&
+            $0.deletingLastPathComponent().standardizedFileURL == parent &&
+            (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+        }) else { error = language.text("Select archive files in the same folder."); return }
+        queue = ArchiveVolumes.sets(urls).map { BatchArchive(volumes: $0) }
+        finderDestination = destination
+        showQueue = true
+    }
     let language = AppLanguage.shared
     @Published var archive: URL?
-    @Published var entries: [ArchiveEntry] = [] { didSet { refreshVisible() } }
-    @Published var selection: Set<String> = []
-    @Published var zipEncoding: ZIPNameEncoding = .auto
+    @Published var entries: [ArchiveEntry] = [] { didSet { invalidatePreviewListing(); refreshVisible() } }
+    @Published var selection: Set<String> = [] { didSet { if selection != oldValue { updateSelectionSize() } } }
+    @Published private(set) var selectionSize: UInt64?
+    @Published private(set) var preparingRows = false
+    @Published var sortOrder = [ArchiveSort(.path)] { didSet { if oldValue != sortOrder { selection = []; refreshVisible() } } }
+    private var summary = ArchiveSummary()
+    private var sizeTask: Task<Void, Never>?
+    @Published private(set) var backPaths: [String] = []
+    @Published private(set) var forwardPaths: [String] = []
+    private var navigating = false
+    @Published var zipEncoding: ZIPNameEncoding = .auto { didSet { if oldValue != zipEncoding { invalidatePreviewListing() } } }
     @Published var detectedZIPEncoding: ZIPNameEncoding?
-    @Published var quickLookURL: URL?
+    @Published var quickLookURL: URL? {
+        didSet {
+            if oldValue != quickLookURL, let root = quickLookRoot {
+                quickLookRoot = nil
+                do { try FileManager.default.removeItem(at: root) }
+                catch { openedCopies.append(root) } // Retry at quit if the panel is still releasing the file.
+            }
+        }
+    }
+    private var quickLookRoot: URL?
+    private var previewListing: PreviewListing?
+    private var previewItem: ArchiveEntry?
     let filePreview = PreviewSession()
     private lazy var previewWindow = FilePreviewWindowController(model: self)
     @Published var showQueue = false
     @Published var showChecksums = false
     @Published var queue: [BatchArchive] = []
     @Published var queueRunning = false
+    @Published private(set) var batchCounts = BatchCounts()
+    private var queueIndices: [UUID: Int] = [:]
+    private var activeJob: UUID?
+    @Published private(set) var lastBatchFailure: String?
     private var conflictForAll: ConflictChoice?
     private var conflictAlert: NSAlert?
-    @Published var filter = "" { didSet { refreshVisible() } }
+    @Published var filter = "" { didSet { if !navigating && oldValue != filter { selection = []; refreshVisible() } } }
     @Published var busy = false { didSet { if busy != oldValue { busy ? startMonitoring() : stopMonitoring() } } }
     @Published var status = AppLanguage.shared.text("Open an archive, or drop files to create one")
     @Published var stdout = ""
     @Published var stderr = ""
-    @Published var progress: Double?
+    @Published var progress: Double? {
+        didSet { updateEstimate(progress) }
+    }
     @Published var engineTask: ArchiveTaskSnapshot?
     @Published var resourceSample = ResourceSample()
     @Published var taskPhase = "Preparing"
@@ -35,6 +74,27 @@ import ArchiveCore
     @Published var taskTitle = "Task progress"
     @Published var taskResult = "running"
     @Published var cancellingTask = false
+    @Published private(set) var pausedTask = false
+    @Published private(set) var estimatedPhaseSeconds: Int?
+    private var estimate = PhaseEstimate()
+    var canPauseTask: Bool {
+        guard busy, hasTaskReport, !cancellingTask, let engineTask, engineTask.state == .running else { return false }
+        return runner.canPause(engineTask.id)
+    }
+    func toggleTaskPause(for id: UUID) {
+        guard engineTask?.id == id, canPauseTask, runner.setPaused(!pausedTask, for: id) else { return }
+        pausedTask.toggle()
+        resetEstimate()
+    }
+    private func resetEstimate() {
+        estimate = PhaseEstimate()
+        if estimatedPhaseSeconds != nil { estimatedPhaseSeconds = nil }
+    }
+    private func updateEstimate(_ fraction: Double?) {
+        guard busy, !pausedTask, !cancellingTask else { resetEstimate(); return }
+        let remaining = estimate.update(fraction, phase: taskPhase, at: ProcessInfo.processInfo.systemUptime)
+        if remaining != estimatedPhaseSeconds { estimatedPhaseSeconds = remaining }
+    }
     @Published var lastPhaseProgress: Double?
     @Published var taskElapsed: TimeInterval = 0
     private var taskStartedAt = ProcessInfo.processInfo.systemUptime
@@ -58,13 +118,70 @@ import ArchiveCore
     }
     @Published var extractionOpenFolder = true
     @Published var editRefusal = "Open an archive first."
+    struct RARCommentDraft: Identifiable {
+        let id = UUID()
+        let archive: URL
+        let text: String
+    }
+    @Published var rarCommentDraft: RARCommentDraft?
+    private var pendingRARComment: (archive: URL, text: String)?
     private var extractionSelection: [String] = []
     var canEdit: Bool { archive != nil && editRefusal.isEmpty && !busy && !inspecting }
     @Published var inputs: [URL] = []
     @Published var error: String? { didSet { if busy && error != nil { taskHadError = true } } }
-    @Published private var recentHistory = RecentArchiveHistory()
+    // Share only in-memory history. Archive sessions, passwords, previews,
+    // selections, progress and helper process groups stay window-local.
+    private static var sessionHistory = RecentArchiveHistory()
+    static let recentChanged = Notification.Name("ArchiveDesk.sessionHistoryChanged")
+    private var recentHistory: RecentArchiveHistory {
+        get { Self.sessionHistory }
+        set {
+            Self.sessionHistory = newValue
+            NotificationCenter.default.post(name: Self.recentChanged, object: nil)
+        }
+    }
     var recent: [URL] { recentHistory.urls }
-    @Published var directory = "" { didSet { refreshVisible() } }
+    func syncWindowPreferences(includePaths: Bool) {
+        let defaults = UserDefaults.standard
+        let mode = MemoryMode(rawValue: defaults.string(forKey: "memoryMode") ?? "") ?? .adaptive
+        let look = defaults.string(forKey: "appearance") ?? "system"
+        let theme = defaults.string(forKey: "colorTheme") == "miku" ? "miku" : "standard"
+        let subfolder = defaults.bool(forKey: "extractionNewFolder")
+        let staging = defaults.bool(forKey: "extractionUseStaging")
+        if appearance != look { appearance = look }
+        if colorTheme != theme { colorTheme = theme }
+        if memoryMode != mode { memoryMode = mode }
+        if extractionNewFolder != subfolder { extractionNewFolder = subfolder }
+        if extractionUseStaging != staging { extractionUseStaging = staging }
+        guard includePaths else { return }
+        let rarPath = defaults.string(forKey: "rar") ?? "/opt/homebrew/bin/rar"
+        let sevenPath = defaults.string(forKey: "sevenZipOverrideV2") ?? ""
+        if rar != rarPath { rar = rarPath }
+        if sevenZip != sevenPath { sevenZip = sevenPath }
+    }
+    private static var detachedCopies: [URL] = []
+    static func cleanDetachedCopies() {
+        for url in detachedCopies { try? FileManager.default.removeItem(at: url) }
+        detachedCopies.removeAll()
+    }
+    func endWindowSession(terminating: Bool = false) {
+        cancelInspection(); cancelCurrentTask()
+        visibleTask?.cancel(); sizeTask?.cancel()
+        if terminating {
+            cleanOpenedCopies()
+        } else {
+            closePreview()
+            // External applications may still use these until ArchiveDesk quits.
+            Self.detachedCopies.append(contentsOf: openedCopies)
+            openedCopies.removeAll()
+        }
+        hideTaskProgress()
+        // Release any hosted SwiftUI panels that retain this model.
+        progressWindow = TaskProgressWindowController(model: self)
+        previewWindow = FilePreviewWindowController(model: self)
+        hostWindow = nil
+    }
+    @Published private(set) var directory = ""
     @Published var packageKind: PackageKind?
     @Published var packageReport: PackageReport?
     @Published var inspecting = false
@@ -87,7 +204,7 @@ import ArchiveCore
     @Published var rar = UserDefaults.standard.string(forKey: "rar") ?? "/opt/homebrew/bin/rar"
     @Published var sevenZip = UserDefaults.standard.string(forKey: "sevenZipOverrideV2") ?? ""
     private var sessionID = UUID()
-    private var session: ArchiveSession? { didSet { sessionID = UUID() } }
+    private var session: ArchiveSession? { didSet { invalidatePreviewListing() } }
     var bundledSevenZip: String { Bundle.main.resourceURL?.appendingPathComponent("Tools/7zz").path ?? "" }
     var resolvedSevenZip: String { sevenZip.isEmpty ? bundledSevenZip : sevenZip }
     let runner = CLIRunner()
@@ -113,15 +230,23 @@ import ArchiveCore
         monitorTask?.cancel(); monitorID = UUID()
         progressWindow.hide()
         hasTaskReport = false; cancellingTask = false; taskHadError = false; taskResult = "running"; lastPhaseProgress = nil
+        pausedTask = false; resetEstimate(); lastBatchFailure = nil; batchCounts = BatchCounts()
         taskStartedAt = ProcessInfo.processInfo.systemUptime; taskElapsed = 0
         let id = monitorID, engine = runner, location = monitorLocation ?? FileManager.default.temporaryDirectory
         runner.observe = { [weak self] snapshot in
             self?.updateTask(id) { model in
+                if model.engineTask?.id != snapshot.id || snapshot.state != .running {
+                    model.pausedTask = false
+                    model.resetEstimate()
+                }
                 model.engineTask = snapshot
                 if snapshot.state == .queued || snapshot.state == .running {
-                    model.progress = snapshot.fraction
-                    model.currentTaskFile = ""
-                    model.taskPhase = ["a": "Compressing", "x": "Extracting", "t": "Verifying", "l": "Reading archive", "lt": "Reading archive"][snapshot.operation] ?? "Processing"
+                    if !model.currentTaskFile.isEmpty { model.currentTaskFile = "" }
+                    let phase = ["a": "Compressing", "x": "Extracting", "t": "Verifying", "l": "Reading archive", "lt": "Reading archive", "-cf": "Creating TAR"][snapshot.operation] ?? "Processing"
+                    if model.taskPhase != phase { model.taskPhase = phase }
+                    if model.progress != snapshot.fraction { model.progress = snapshot.fraction }
+                } else if snapshot.state != .completed, let fraction = snapshot.fraction {
+                    model.progress = fraction
                 }
             }
         }
@@ -143,11 +268,17 @@ import ArchiveCore
             }
         }
     }
-    private func acceptSample(_ sample: ResourceSample, id: UUID) { if busy && monitorID == id { resourceSample = sample } }
+    private func acceptSample(_ sample: ResourceSample, id: UUID) {
+        guard busy, monitorID == id else { return }
+        resourceSample = sample
+        if estimate.isStale(at: ProcessInfo.processInfo.systemUptime) { resetEstimate() }
+    }
     private func stopMonitoring() {
         taskElapsed = ProcessInfo.processInfo.systemUptime - taskStartedAt
-        lastPhaseProgress = progress
-        taskResult = taskHadError ? "failed" : (cancellingTask || (queueRunning && queue.contains { $0.state == "cancelled" })) ? "cancelled" : "completed"
+        taskResult = taskHadError ? "failed" : (cancellingTask || batchCounts.cancelled > 0) ? "cancelled" : "completed"
+        // Only the outer task can confirm success, after any validation and publication.
+        lastPhaseProgress = taskResult == "completed" ? 1 : progress
+        pausedTask = false; resetEstimate()
         monitorTask?.cancel(); monitorTask = nil; monitorID = UUID(); monitorLocation = nil
         runner.observe = nil
         // Keep the final report visible, even if the archive finished between samples.
@@ -166,25 +297,72 @@ import ArchiveCore
     private func refreshVisible() {
         visibleTask?.cancel()
         let id = UUID(); visibleID = id
-        let source = entries, path = directory, query = filter
+        let source = entries, path = directory, query = filter, sort = sortOrder.first ?? ArchiveSort(.path)
         visible = []; allVisible = []; visibleTotal = 0
+        preparingRows = !source.isEmpty
         guard !source.isEmpty else { return }
         visibleTask = Task {
-            let work = Task.detached(priority: .userInitiated) { ArchiveBrowser.children(source, directory: path, filter: query) }
+            if !query.isEmpty {
+                do { try await Task.sleep(nanoseconds: 140_000_000) } catch { return }
+            }
+            guard !Task.isCancelled else { return }
+            let work = Task.detached(priority: .userInitiated) {
+                ArchiveBrowser.children(source, directory: path, filter: query, sort: sort)
+            }
             let rows = await withTaskCancellationHandler(operation: { await work.value }, onCancel: { work.cancel() })
             guard !Task.isCancelled, visibleID == id else { return }
             allVisible = rows; visibleTotal = rows.count; visible = Array(rows.prefix(2000))
+            preparingRows = false
         }
     }
-    func showMoreRows() { visible = Array(allVisible.prefix(visible.count + 2000)) }
+    func showMoreRows() { visible.append(contentsOf: allVisible.dropFirst(visible.count).prefix(2000)) }
     var selectedEntry: ArchiveEntry? { selection.count == 1 ? visible.first { selection.contains($0.id) } : nil }
-    func navigate(_ path: String) { directory = path; selection = []; filter = "" }
+    private func updateSelectionSize() {
+        sizeTask?.cancel()
+        selectionSize = nil
+        guard !selection.isEmpty else { return }
+        if let item = selectedEntry, !item.isDirectory { selectionSize = UInt64(item.size); return }
+        let chosen = selection, source = entries
+        sizeTask = Task {
+            guard !Task.isCancelled else { return }
+            let work = Task.detached(priority: .utility) { ArchiveSummary.selectedBytes(chosen, in: source) }
+            let bytes = await withTaskCancellationHandler(operation: { await work.value }, onCancel: { work.cancel() })
+            if !Task.isCancelled { selectionSize = bytes }
+        }
+    }
+    private func move(to path: String) {
+        navigating = true
+        directory = path; selection = []; filter = ""
+        navigating = false
+        refreshVisible()
+    }
+    func navigate(_ path: String) {
+        if directory != path {
+            backPaths.append(directory)
+            if backPaths.count > 100 { backPaths.removeFirst() }
+            forwardPaths.removeAll()
+        }
+        move(to: path)
+    }
+    func goBack() {
+        guard !busy, let path = backPaths.popLast() else { return }
+        forwardPaths.append(directory); move(to: path)
+    }
+    func goForward() {
+        guard !busy, let path = forwardPaths.popLast() else { return }
+        backPaths.append(directory); move(to: path)
+    }
     func goUp() { navigate((directory as NSString).deletingLastPathComponent) }
     func clearRecent() {
         recentHistory.clear()
         UserDefaults.standard.removeObject(forKey: "recentArchives")
         NSDocumentController.shared.clearRecentDocuments(nil)
         status = language.text("History cleared. Original files were not deleted.")
+    }
+    private func invalidatePreviewListing() {
+        sessionID = UUID()
+        previewListing = nil
+        if quickLookURL != nil || previewItem != nil { closePreview() }
     }
     func cleanOpenedCopies() {
         closePreview()
@@ -210,11 +388,12 @@ import ArchiveCore
         if item.isDirectory { navigate(item.path); return }
         guard let kind = item.previewKind else { quickLook(item); return }
         closePreview()
+        previewItem = item
         let id = filePreview.begin(name: item.name, kind: kind)
         previewWindow.show()
         guard let size = UInt64(item.size), size <= PreviewSafety.maximumBytes,
               kind != .image || size <= FilePreviewContent.imageLimit else {
-            filePreview.fail(kind == .image ? "Image preview is limited to 32 MiB and 32 million pixels." : "Drag export and Quick Look support regular files up to 512 MiB.", requestID: id)
+            filePreview.fail(kind == .image ? "Image preview is limited to 32 MiB and 32 million pixels." : "Preview is limited to 512 MiB. Extract the file to open it.", requestID: id)
             return
         }
         prepareCopy(item, inspect: true, requestID: id, retainUntilQuit: false) { [weak self] result in
@@ -230,7 +409,16 @@ import ArchiveCore
     }
     func closePreview() {
         if let id = filePreview.requestID, copyRequestID == id { cancelCurrentTask() }
+        if quickLookURL != nil { quickLookURL = nil }
+        previewItem = nil
         filePreview.close(); previewWindow.hide()
+    }
+    func extractPreviewItem() {
+        guard !busy, let item = previewItem else { return }
+        closePreview()
+        // The main window selection might have changed while the preview was open.
+        selection = [item.id]
+        extract(selected: true)
     }
     func activateInBrowser(_ item: ArchiveEntry) {
         if item.previewKind != nil { preview(item) } else { activate(item) }
@@ -239,11 +427,30 @@ import ArchiveCore
         guard item.canOpenCopy else { error = language.text("This type cannot be previewed. Extract it to inspect it yourself."); return }
         guard !busy else { return }
         closePreview()
-        prepareCopy(item, inspect: true) { result in if case .success(let url) = result { self.quickLookURL = url } }
+        if let size = UInt64(item.size), size > PreviewSafety.maximumBytes {
+            let alert = NSAlert()
+            alert.messageText = language.text("Preview is limited to 512 MiB. Extract the file to open it.")
+            alert.addButton(withTitle: language.text("Extract This File…"))
+            alert.addButton(withTitle: language.text("Cancel"))
+            if alert.runModal() == .alertFirstButtonReturn { selection = [item.id]; extract(selected: true) }
+            return
+        }
+        prepareCopy(item, inspect: true, retainUntilQuit: false) { result in
+            switch result {
+            case .success(let url):
+                self.quickLookURL = url
+                self.quickLookRoot = url.deletingLastPathComponent()
+            case .failure(let error):
+                if !(error is CancellationError) { self.error = self.language.message(error) }
+            }
+        }
     }
-    private func prepareCopy(_ item: ArchiveEntry, inspect: Bool, requestID: UUID = UUID(), retainUntilQuit: Bool = true, completion: @escaping (Result<URL, Error>) -> Void) {
+    private func prepareCopy(_ item: ArchiveEntry, inspect: Bool, requestID: UUID = UUID(), retainUntilQuit: Bool = true,
+                             folder: SingleFileExporter.Folder? = nil, completion: @escaping (Result<URL, Error>) -> Void) {
         guard !busy, let source = session?.workingURL ?? archive else { completion(.failure(ArchiveError.invalid("Another task is running."))); return }
-        let rows = entries, engine = resolvedSevenZip, encoding = zipEncoding, engineRunner = runner
+        let listing = previewListing ?? PreviewListing(entries: entries, source: source)
+        previewListing = listing
+        let generation = sessionID, engine = resolvedSevenZip, encoding = zipEncoding, engineRunner = runner
         var secret = password
         busy = true; copyRequestID = requestID; status = language.text("Preparing file export")
         let log = taskLog(stdoutLimit: nil)
@@ -256,19 +463,23 @@ import ArchiveCore
                     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
                     let attemptSecret = secret
                     let work = Task.detached(priority: .userInitiated) {
-                        let file = try await SingleFileExporter.export(item, entries: rows, source: source, root: root, engine: engine, password: attemptSecret, encoding: encoding, runner: engineRunner, update: log)
+                        if let folder {
+                            return try await folder.export(listing: listing, root: root, engine: engine, password: attemptSecret, encoding: encoding, runner: engineRunner, update: log)
+                        }
+                        let file = try await SingleFileExporter.export(item, listing: listing, root: root, engine: engine, password: attemptSecret, encoding: encoding, runner: engineRunner, update: log)
                         if inspect { try PreviewSafety.validate(file, inside: root) }
                         return file
                     }
                     let file = try await withTaskCancellationHandler(operation: { try await work.value }, onCancel: { work.cancel() })
                     try Task.checkCancellation()
+                    guard generation == sessionID else { throw CancellationError() }
                     if retainUntilQuit { openedCopies.append(root) }
                     password = attemptSecret
                     status = language.text("Temporary copy ready. Changes are not saved to the archive."); completion(.success(file))
                     return
                 } catch {
                     try? FileManager.default.removeItem(at: root)
-                    if let failure = error as? FileExportPasswordError, !Task.isCancelled {
+                    if let failure = error as? FileExportPasswordError, !Task.isCancelled, generation == sessionID {
                         password = ""
                         guard let replacement = requestExportPassword(item, retry: failure == .incorrect), !Task.isCancelled else {
                             status = language.text("cancelled"); completion(.failure(CancellationError())); return
@@ -306,10 +517,19 @@ import ArchiveCore
         return nil
     }
     func dragProvider(_ item: ArchiveEntry) -> NSItemProvider {
-        let provider = NSItemProvider(); provider.suggestedName = item.name
-        guard !busy, !item.isDirectory, !item.isLink, session != nil else { return provider }
+        let provider = NSItemProvider()
+        guard !busy, !item.isLink, session != nil else { return provider }
         let sourceSessionID = sessionID
-        let type = UTType(filenameExtension: item.suffix) ?? .data
+        let folder: SingleFileExporter.Folder?
+        if selection.count > 1, selection.contains(item.id) {
+            let filename = archive?.deletingPathExtension().lastPathComponent ?? ""
+            let name = filename.isEmpty || filename.hasPrefix(".") ? "ArchiveDesk" : filename
+            folder = .init(selected: selection, base: directory, name: name)
+        } else if item.isDirectory {
+            folder = .init(selected: [item.path], base: item.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")), name: item.name)
+        } else { folder = nil }
+        provider.suggestedName = folder?.name ?? item.name
+        let type: UTType = folder != nil ? .folder : (UTType(filenameExtension: item.suffix) ?? .data)
         provider.registerFileRepresentation(forTypeIdentifier: type.identifier, fileOptions: [], visibility: .all) { completion in
             let progress = Progress(totalUnitCount: 1)
             let requestID = UUID()
@@ -318,7 +538,7 @@ import ArchiveCore
                 guard !progress.isCancelled, self.sessionID == sourceSessionID else {
                     completion(nil, false, CancellationError()); return
                 }
-                self.prepareCopy(item, inspect: false, requestID: requestID) { result in
+                self.prepareCopy(item, inspect: false, requestID: requestID, folder: folder) { result in
                     switch result {
                     case .success(let url): progress.completedUnitCount = 1; completion(url, false, nil)
                     case .failure(let error): completion(nil, false, error)
@@ -333,54 +553,97 @@ import ArchiveCore
         guard !busy else { showQueue = queueRunning; return }
         let panel = NSOpenPanel(); panel.allowsMultipleSelection = true; panel.canChooseDirectories = false
         guard panel.runModal() == .OK else { return }
-        queue = panel.urls.map { BatchArchive(source: $0) }; showQueue = true
+        receiveArchives(panel.urls, batch: true)
     }
-    func startBatch(secret: String, encoding: ZIPNameEncoding) {
-        guard !busy, !queue.isEmpty else { return }
-        let panel = NSOpenPanel(); panel.canChooseFiles = false; panel.canChooseDirectories = true
-        panel.prompt = language.text("Choose Extraction Location")
-        guard panel.runModal() == .OK, let parent = panel.url else { return }
-        let jobs = queue.map { BatchArchive(source: $0.source) }; queue = jobs
-        let engine = resolvedSevenZip, policy = extractionPolicy, engineRunner = runner, useStaging = extractionUseStaging
+    func startBatch(secret: String, encoding: ZIPNameEncoding, failedOnly: Bool = false) {
+        guard !busy, !queue.isEmpty, !failedOnly || queue.contains(where: { $0.state == "failed" }) else { return }
+        let finder = finderDestination
+        let parent: URL
+        if finder != nil {
+            parent = queue[0].source.deletingLastPathComponent()
+        } else {
+            let panel = NSOpenPanel(); panel.canChooseFiles = false; panel.canChooseDirectories = true
+            panel.prompt = language.text("Choose Extraction Location")
+            guard panel.runModal() == .OK, let chosen = panel.url else { return }
+            parent = chosen
+        }
+        let jobs = BatchArchives.prepare(&queue, failedOnly: failedOnly)
+        queueIndices = Dictionary(uniqueKeysWithValues: queue.enumerated().map { ($0.element.id, $0.offset) })
+        let engine = resolvedSevenZip, policy = finder == nil ? extractionPolicy : .skip
+        let engineRunner = runner, useStaging = finder != nil || extractionUseStaging
         monitorLocation = parent; busy = true; queueRunning = true
-        let log = taskLog(stdoutLimit: nil), id = monitorID
+        batchCounts = BatchCounts(total: jobs.count)
+        let id = monitorID
         presentTaskProgress("Batch extraction queue")
         exportTask = Task {
-            defer { busy = false; queueRunning = false; progress = nil }
+            defer {
+                busy = false; queueRunning = false; progress = nil
+                activeJob = nil; queueIndices.removeAll()
+            }
             let work = Task.detached(priority: .userInitiated) {
-                await BatchArchives.execute(jobs, process: { job in
-                    await self.resetConflictChoice()
+                let diagnostic = BatchDiagnostic()
+                _ = await BatchArchives.execute(jobs, process: { job in
+                    diagnostic.capture("")
+                    let log = await self.jobLog(for: job.id, monitor: id, diagnostic: diagnostic)
                     return try await BatchExtractor.extract(job.source, parent: parent, engine: engine, runner: engineRunner, password: secret, encoding: encoding, policy: policy, conflict: { path in await self.askConflict(path) }, update: log, progress: { report in
                         self.updateTask(id) { model in
-                            model.updateTaskPhase("Publishing files", fraction: report.fraction)
+                            guard model.activeJob == job.id else { return }
+                            model.updateTaskPhase(useStaging ? "Publishing files" : "Extracting", fraction: report.fraction)
                             model.currentTaskFile = report.currentFile
                         }
-                    }, useStaging: useStaging)
-                }, update: { job in await self.acceptJob(job) })
+                    }, useStaging: useStaging, extractHere: finder == .here)
+                }, diagnostics: { diagnostic.text }, update: { job in await self.acceptJob(job) })
             }
-            _ = await withTaskCancellationHandler(operation: { await work.value }, onCancel: { work.cancel() })
+            await withTaskCancellationHandler(operation: { await work.value }, onCancel: { work.cancel() })
             status = language.text("Batch finished. Check each task result.")
         }
     }
-    private func resetConflictChoice() { conflictForAll = nil }
+    private func jobLog(for job: UUID, monitor: UUID, diagnostic: BatchDiagnostic) -> (String, String) -> Void {
+        { stdout, stderr in
+            diagnostic.capture(stderr)
+            self.updateTask(monitor) { model in
+                guard model.activeJob == job else { return }
+                model.stdout = String(stdout.suffix(100_000))
+                model.stderr = String(stderr.suffix(100_000))
+            }
+        }
+    }
     private func acceptJob(_ job: BatchArchive) {
-        if job.state == "failed" { taskHadError = true }
-        if let index = queue.firstIndex(where: { $0.id == job.id }) { queue[index] = job }
-        if job.state == "running" { status = job.source.lastPathComponent; progress = nil }
+        guard let index = queueIndices[job.id], queue.indices.contains(index), queue[index].id == job.id else { return }
+        queue[index] = job
+        if job.state == "running" {
+            activeJob = job.id; conflictForAll = nil; stderr = ""; stdout = ""
+            status = job.source.lastPathComponent; progress = nil; currentTaskFile = ""; taskPhase = "Preparing"
+            return
+        }
+        activeJob = nil
+        batchCounts.record(job.state)
+        if job.state == "failed" {
+            taskHadError = true
+            if lastBatchFailure == nil {
+                lastBatchFailure = [job.source.lastPathComponent, job.archiveError.map { language.message($0) } ?? language.text(job.detail), job.diagnostics]
+                    .filter { !$0.isEmpty }.joined(separator: "\n")
+            }
+        }
     }
     func executable(for url: URL) -> String { resolvedSevenZip }
     func chooseArchive() {
         guard !busy else { return }
         let panel = NSOpenPanel(); panel.canChooseDirectories = false
-        if panel.runModal() == .OK, let url = panel.url { open(url) }
+        if panel.runModal() == .OK, let url = panel.url { receiveArchives([url]) }
     }
     func receive(_ urls: [URL]) {
-        guard !busy else { return }
-        if urls.count > 1, urls.allSatisfy({ ArchiveCommands.extensions.contains($0.pathExtension.lowercased()) && (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) != true }) {
-            queue = urls.map { BatchArchive(source: $0) }; showQueue = true; return
-        }
-        if urls.count == 1, let url = urls.first, ArchiveCommands.extensions.contains(url.pathExtension.lowercased()), (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) != true { open(url) }
-        else { inputs = urls; showCreate = true }
+        guard !busy, !urls.isEmpty else { return }
+        if urls.allSatisfy({ ArchiveVolumes.recognizes($0) && (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) != true }) {
+            receiveArchives(urls)
+        } else { inputs = urls; showCreate = true }
+    }
+    private func receiveArchives(_ urls: [URL], batch: Bool = false) {
+        do {
+            let sources = ArchiveVolumes.sets(urls)
+            if !batch, sources.count == 1, let set = sources.first { open(try set.validate()) }
+            else { finderDestination = nil; queue = sources.map { BatchArchive(volumes: $0) }; showQueue = true }
+        } catch { self.error = language.message(error) }
     }
     func chooseInputs() {
         guard !busy else { return }
@@ -395,30 +658,59 @@ import ArchiveCore
         browse()
     }
     func browse() {
-        guard !busy else { return }
-        guard let archive else { return }
+        guard !busy, let archive else { return }
         closePreview()
-        do {
-            let resolved = zipEncoding.resolved(for: archive)
-            detectedZIPEncoding = zipEncoding == .auto && resolved != .auto ? resolved : nil
-            let args = try ArchiveCommands.list(archive, password: password, using: .sevenZip, encoding: zipEncoding)
-            editRefusal = "Archive must be listed successfully before editing."
-            entries = []; selection = []; directory = ""
-            launch(language.text("Reading archive"), executable: executable(for: archive), args: args, secret: password, preparing: archive, success: { result in
-                let parsed = result.archiveEntries(backend: .sevenZip)
-                guard Set(parsed.map(\.path)).count == parsed.count else { self.error = self.language.text("Duplicate paths prevent reliable item selection."); return }
-                self.entries = parsed
-                self.editRefusal = self.password.isEmpty ? (ArchiveEditor.refusal(archive, listing: result.stdout) ?? "") : "Encrypted archives are read-only in this version."
-                if self.zipEncoding != .auto || self.detectedZIPEncoding != nil { self.editRefusal = "Archives using a filename encoding override are read-only." }
-                let kind = PackageInspector.kind(archive: archive, entries: parsed)
-                if kind == .ipa || kind == .apk { self.editRefusal = "Application packages are read-only." }
-                self.packageKind = kind == .ipa || kind == .apk || ["ipa", "apk"].contains(archive.pathExtension.lowercased()) ? kind : nil
-                self.packageReport = nil
-                self.status = self.language.text("{0} items · {1}", String(parsed.count), archive.lastPathComponent)
-            })
-        } catch { self.error = language.message(error) }
+        cancelInspection(); packageKind = nil; packageReport = nil
+        editRefusal = "Archive must be listed successfully before editing."
+        summary = ArchiveSummary()
+        entries = []; selection = []; directory = ""; backPaths = []; forwardPaths = []
+        detectedZIPEncoding = nil; session = nil; busy = true
+        stdout = ""; stderr = ""; status = language.text("Reading archive")
+        let secret = password, executable = resolvedSevenZip, encoding = zipEncoding
+        let engine = runner, log = taskLog(stdoutLimit: 200_000)
+        exportTask = Task {
+            defer { busy = false; progress = nil }
+            do {
+                let work = Task.detached(priority: .userInitiated) {
+                    let session = try await ArchiveSession.prepare(archive, sevenZip: executable, runner: engine, update: log)
+                    let resolved = encoding.resolved(for: session.workingURL)
+                    let args = try ArchiveCommands.list(session.workingURL, password: secret, using: .sevenZip, encoding: resolved)
+                    let result = try await engine.run(executable: executable, arguments: args, password: secret, update: log)
+                    if result.cancelled { throw CancellationError() }
+                    guard result.status == 0 else {
+                        throw ArchiveError.details("Engine exit code {0}. Check stderr/stdout. If the password is wrong, enter it and reload.", [String(result.status)])
+                    }
+                    let rows = result.archiveEntries(backend: .sevenZip)
+                    let summary = try ArchiveSummary(rows)
+                    let kind = PackageInspector.kind(archive: archive, entries: rows)
+                    var refusal = secret.isEmpty ? (ArchiveEditor.refusal(archive, listing: result.stdout) ?? "") : "Encrypted archives are read-only in this version."
+                    if encoding != .auto || resolved != .auto { refusal = "Archives using a filename encoding override are read-only." }
+                    if kind == .ipa || kind == .apk { refusal = "Application packages are read-only." }
+                    try Task.checkCancellation()
+                    return (session, resolved, rows, summary, kind, refusal, String(result.stdout.suffix(200_000)), String(result.stderr.suffix(100_000)))
+                }
+                let result = try await withTaskCancellationHandler(operation: { try await work.value }, onCancel: { work.cancel() })
+                try Task.checkCancellation()
+                session = result.0
+                detectedZIPEncoding = encoding == .auto && result.1 != .auto ? result.1 : nil
+                summary = result.3; editRefusal = result.5
+                let kind = result.4
+                packageKind = kind == .ipa || kind == .apk || ["ipa", "apk"].contains(archive.pathExtension.lowercased()) ? kind : nil
+                stdout = result.6; stderr = result.7
+                entries = result.2
+                status = language.text("{0} items · {1}", String(entries.count), archive.lastPathComponent)
+            } catch is CancellationError {
+                cancellingTask = true; status = language.text("cancelled")
+            } catch {
+                if Task.isCancelled { cancellingTask = true; status = language.text("cancelled") }
+                else { self.error = language.message(error); status = language.text("Reading the archive failed. Check the task log.") }
+            }
+        }
     }
-    func cancelInspection() { inspectionTask?.cancel(); inspectionID = UUID() }
+    func cancelInspection() {
+        inspectionTask?.cancel(); inspectionTask = nil
+        inspectionID = UUID(); inspecting = false
+    }
     func cancelCurrentTask() {
         if busy { cancellingTask = true }
         exportTask?.cancel()
@@ -452,7 +744,7 @@ import ArchiveCore
     func extract(selected: Bool) {
         guard !busy else { return }
         guard archive != nil, !entries.isEmpty else { return }
-        guard entries.allSatisfy({ ArchiveCommands.safePath($0.path) && !$0.isLink }) else { error = language.text("This archive contains unsafe paths or links. Extraction was refused; inspect it with a trusted tool."); return }
+        guard summary.canExtract else { error = language.text("This archive contains unsafe paths or links. Extraction was refused; inspect it with a trusted tool."); return }
         guard !selected || !selection.isEmpty else { return }
         // Preserve directory selections instead of expanding thousands of paths into argv.
         extractionSelection = selected ? Array(selection).sorted() : []; showExtraction = true
@@ -491,17 +783,10 @@ import ArchiveCore
                             guard listed.status == 0 else { throw ArchiveError.invalid("Reading the archive failed. Check the task log.") }
                             let rows = listed.archiveEntries(backend: .sevenZip)
                             let compressed = UInt64((try? source.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
-                            _ = try ExtractionSafety.validate(rows, compressedBytes: compressed)
                             if !useStaging {
-                                return try await DirectExtractor.extract(source, entries: rows, destination: destination, selected: chosen, engine: engine, password: secret, encoding: encoding, runner: engineRunner, update: log, conflict: { path in await self.askConflict(path) })
+                                return try await DirectExtractor.extract(source, entries: rows, compressedBytes: compressed, destination: destination, selected: chosen, engine: engine, password: secret, encoding: encoding, runner: engineRunner, update: log, conflict: { path in await self.askConflict(path) })
                             }
-                            let selectedRows = chosen.isEmpty ? rows : rows.filter { row in chosen.contains { row.path == $0 || row.path.hasPrefix($0.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/") } }
-                            let estimated = try ExtractionSafety.validate(selectedRows)
-                            try DiskSpace.requireStaging(estimated, stage: stage, destination: destination)
-                            try Task.checkCancellation()
-                            let extracted = try await engineRunner.run(executable: engine, arguments: ArchiveCommands.extract(source, destination: stage, selected: chosen, password: secret, using: .sevenZip, encoding: encoding), password: secret, diskGuard: stage, update: log)
-                            if extracted.cancelled { throw CancellationError() }
-                            guard extracted.status == 0 else { throw ArchiveError.invalid("Extraction failed. Check the task log. The destination was not changed.") }
+                            try await ExtractionStaging.extract(source, entries: rows, compressedBytes: compressed, stage: stage, destination: destination, selected: chosen, engine: engine, password: secret, encoding: encoding, runner: engineRunner, update: log)
                         }
                         await self.updateTaskPhase("Publishing files", fraction: nil)
                         return try await ExtractionMerger.merge(from: stage, to: destination, policy: policy, conflict: { path in
@@ -535,7 +820,7 @@ import ArchiveCore
         progressWindow.hide() // Do not cover a conflict sheet with the progress panel.
         alert.informativeText = path + "\n" + language.text("Replacing keeps a backup beside the existing file.")
         for title in ["Do not replace", "Replace this file", "Replace all", "Cancel Task"] { alert.addButton(withTitle: language.text(title)) }
-        guard let window = NSApp.windows.first(where: { $0.isVisible && $0.canBecomeMain }) else { return .cancel }
+        guard let window = self.hostWindow ?? NSApp.windows.first(where: { $0.isVisible && $0.canBecomeMain }) else { return .cancel }
         return await withCheckedContinuation { continuation in
             alert.beginSheetModal(for: window.attachedSheet ?? window) { response in
                 self.conflictAlert = nil
@@ -591,7 +876,7 @@ import ArchiveCore
                 busy = false; browse()
                 let done = NSAlert(); done.messageText = language.text("Archive updated")
                 done.informativeText = language.text("Original backup: {0}", backup.path); done.addButton(withTitle: language.text("OK"))
-                if let window = NSApp.windows.first(where: { $0.isVisible && $0.canBecomeMain }) { done.beginSheetModal(for: window) { _ in } }
+                if let window = self.hostWindow ?? NSApp.windows.first(where: { $0.isVisible && $0.canBecomeMain }) { done.beginSheetModal(for: window) { _ in } }
             } catch { self.error = language.message(error); status = language.text("Editing stopped. The original archive was not replaced."); busy = false }
         }
     }
@@ -599,6 +884,70 @@ import ArchiveCore
         guard !busy else { return }
         guard let archive else { return }
         do { launch(language.text("Testing archive"), executable: executable(for: archive), args: try ArchiveCommands.test(session?.workingURL ?? archive, password: password, using: .sevenZip), secret: password) } catch { self.error = language.message(error) }
+    }
+    func openRARComment() {
+        guard canEdit, let archive, ArchiveCommands.backend(archive) == .rar, requireRAR() else { return }
+        let executable = rar, engine = runner
+        busy = true; stdout = ""; stderr = ""; status = language.text("Reading RAR comment")
+        let log = taskLog()
+        exportTask = Task {
+            defer { busy = false; progress = nil }
+            do {
+                let text = try await RARUtilities.comment(archive, executable: executable, runner: engine, update: log)
+                try Task.checkCancellation()
+                guard self.archive == archive else { return }
+                rarCommentDraft = RARCommentDraft(archive: archive, text: text)
+                status = language.text("{0} items · {1}", String(entries.count), archive.lastPathComponent)
+            } catch is CancellationError {
+                cancellingTask = true; status = language.text("cancelled")
+            } catch {
+                self.error = language.message(error); status = language.text("Cannot read this RAR comment.")
+            }
+        }
+    }
+
+    func saveRARComment(_ text: String, draft: RARCommentDraft) {
+        guard rarCommentDraft?.id == draft.id, draft.archive == archive, canEdit else { return }
+        pendingRARComment = (draft.archive, text)
+        rarCommentDraft = nil
+    }
+
+    // Present the normal edit confirmation only after the comment sheet has closed.
+    func finishRARComment() {
+        guard let pending = pendingRARComment else { return }
+        pendingRARComment = nil
+        guard archive == pending.archive, canEdit else { return }
+        editArchive(.comment(pending.text), detail: language.text(pending.text.isEmpty ? "Remove the RAR comment?" : "Save this RAR comment?"))
+    }
+
+    func repairRAR() {
+        // A damaged archive may not have listed successfully. Repair only needs the source URL.
+        guard !busy, let archive, ArchiveCommands.backend(archive) == .rar, requireRAR() else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.canCreateDirectories = true
+        panel.title = language.text("Repair RAR Archive")
+        panel.prompt = language.text("Repair")
+        panel.message = language.text("Choose where to save a tested copy of {0}. The original stays unchanged. Some files may not be recoverable.", archive.lastPathComponent)
+        panel.directoryURL = archive.deletingLastPathComponent()
+        guard panel.runModal() == .OK, let destination = panel.url, !busy, self.archive == archive else { return }
+        monitorLocation = destination
+        busy = true; stdout = ""; stderr = ""; status = language.text("Repairing RAR archive")
+        presentTaskProgress("Repairing RAR archive")
+        let log = taskLog(), engine = runner, executable = rar, secret = password
+        exportTask = Task {
+            defer { busy = false; progress = nil }
+            do {
+                let repaired = try await RARUtilities.repair(archive, into: destination, executable: executable,
+                                                            password: secret, runner: engine, update: log)
+                status = language.text("Repaired copy saved as {0}", repaired.lastPathComponent)
+                NSWorkspace.shared.activateFileViewerSelecting([repaired])
+            } catch is CancellationError {
+                cancellingTask = true; status = language.text("cancelled")
+            } catch {
+                self.error = language.message(error)
+                status = language.text("Repair failed. The original archive was not changed.")
+            }
+        }
     }
     func recovery(_ command: String) {
         guard !busy else { return }
@@ -637,21 +986,15 @@ import ArchiveCore
             }
         } catch { self.error = language.message(error) }
     }
-    var totalUncompressedBytes: UInt64 {
-        entries.filter { !$0.isDirectory }.reduce(UInt64(0)) { total, item in
-            let sum = total.addingReportingOverflow(UInt64(item.size) ?? 0)
-            return sum.overflow ? UInt64.max : sum.partialValue
-        }
-    }
+    var totalUncompressedBytes: UInt64 { summary.bytes }
     func archiveInfo() {
         guard let archive else { return }
-        let files = entries.filter { !$0.isDirectory }
         let bytes = totalUncompressedBytes
         let formatted = ByteCountFormatter.string(fromByteCount: Int64(min(bytes, UInt64(Int64.max))), countStyle: .file)
         let alert = NSAlert()
         alert.messageText = language.text("Archive Information")
         alert.informativeText = archive.lastPathComponent + "\n" +
-            language.text("Files: {0} · Folders: {1}", String(files.count), String(entries.filter(\.isDirectory).count)) + "\n" +
+            language.text("Files: {0} · Folders: {1}", String(summary.files), String(entries.count - summary.files)) + "\n" +
             language.text("Uncompressed Size: {0} bytes", "\(formatted) · \(bytes)") + "\n" +
             language.text("Based on the loaded listing, not a complete format-property inspection.")
         alert.addButton(withTitle: language.text("OK")); alert.runModal()
@@ -666,37 +1009,21 @@ import ArchiveCore
         if alert.runModal() == .alertFirstButtonReturn { NSWorkspace.shared.open(URL(string: "https://www.rarlab.com/download.htm")!) }
         return false
     }
-    func launch(_ title: String, executable: String, args: [String], directory: URL? = nil, secret: String = "", preparing: URL? = nil, verification: [String]? = nil, completion: @escaping () -> Void = {}, success: @escaping (CLIResult) -> Void = { _ in }) {
+    func launch(_ title: String, executable: String, args: [String], secret: String = "") {
         guard !busy else { return }
         busy = true; progress = nil; stdout = ""; stderr = ""; status = title
         let log = taskLog(stdoutLimit: 200_000)
-        if ["a", "x", "t"].contains(args.first ?? "") { presentTaskProgress(title) }
+        if args.first != "-?" { presentTaskProgress(title) }
         exportTask = Task {
-            defer { busy = false; progress = nil; completion() }
+            defer { busy = false; progress = nil }
             do {
-                var actualArgs = args
-                if let preparing {
-                    session = nil
-                    session = try await ArchiveSession.prepare(preparing, sevenZip: executable, runner: runner, update: log)
-                    actualArgs = try ArchiveCommands.list(session!.workingURL, password: secret, using: .sevenZip, encoding: zipEncoding)
-                }
-                let result = try await runner.run(executable: executable, arguments: actualArgs, directory: directory, password: secret, update: log)
+                let result = try await runner.run(executable: executable, arguments: args, password: secret, update: log)
                 stdout = String(result.stdout.suffix(200_000)); stderr = String(result.stderr.suffix(100_000))
                 if result.cancelled { cancellingTask = true; status = language.text("Cancelled. Partial output may remain; check the destination.") }
-                else if result.status == 0 {
-                    if let verification {
-                        status = language.text("Test After Archiving")
-                        let checked = try await runner.run(executable: executable, arguments: verification, password: secret) { _, _ in }
-                        stdout += "\n--- Post-create test ---\n" + String(checked.stdout.suffix(100_000))
-                        stderr += "\n" + String(checked.stderr.suffix(100_000))
-                        guard !checked.cancelled, checked.status == 0 else {
-                            error = language.text("The archive was created, but its test failed or was cancelled. Check the log.")
-                            status = language.text("Post-create Test Failed"); return
-                        }
-                    }
-                    status = language.text("{0} · Done", title); success(result)
-                }
+                else if result.status == 0 { status = language.text("{0} · Done", title) }
                 else { status = language.text("{0} · Exit code {1}", title, String(result.status)); error = language.text("Engine exit code {0}. Check stderr/stdout. If the password is wrong, enter it and reload.", String(result.status)) }
+            } catch is CancellationError {
+                cancellingTask = true; status = language.text("cancelled")
             } catch { self.error = language.message(error); status = language.text("Unable to Run") }
         }
     }

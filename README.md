@@ -2,6 +2,13 @@
 
 macOS 原生归档管理器，支持 macOS 14+、Apple Silicon 和 Intel。使用 SwiftUI 界面和独立命令行引擎，不自行实现 RAR 编解码。
 
+## 1.1.0-beta.9（build 25）
+
+- 大型目录读取更快。可按列排序、查看选中项目总大小，用 ⌘[ 和 ⌘] 后退或前进，用 ⇧⌘N 打开独立窗口。
+- 拖入多个分卷会自动归组。缺卷时提示文件名，其他任务继续，可单独重试所有失败项。进度窗口保留最终结果，支持在引擎运行时暂停、继续并估算当前阶段剩余时间。
+- 在 Finder 的“服务”中选择解压到当前位置或同名文件夹，确认后暂存解压并跳过同名文件。创建压缩包可保存多个命名预设。在“恢复数据”菜单可修复 RAR 副本或编辑注释，需另装 RARLAB 命令行工具。
+- 解决大量长路径导致的参数过长问题。同卷创建单个压缩包时，验证后可直接改名发布，减少整包复制。[更新说明与限制](docs/releases/1.1.0-beta.9.md)
+
 ## 1.1.0-beta.8（build 24）
 
 路径栏支持逐级返回，拖入文件时会高亮目标区域。改进 ZIP 密码提示、分卷创建、音频跳转和 Miku 配色，修复包检查状态与暂存解压问题。[本版发布说明](docs/releases/1.1.0-beta.8.md)
@@ -57,20 +64,20 @@ macOS 使用 **AVFoundation / AVKit / ImageIO**，不是 iOS 的 FFmpeg 解码�
 
 ## 安装
 
-下载 `ArchiveDesk-1.1.0-beta.8-universal.dmg`，退出旧版后打开磁盘映像，把 ArchiveDesk 拖入“应用程序”。发布页也提供应用 ZIP、源码 ZIP 和 SHA-256 校验文件。[下载 1.1.0-beta.8](https://github.com/HachiMiku39/rar_for_macos_gui/releases/tag/v1.1.0-beta.8) · [全部版本](https://github.com/HachiMiku39/rar_for_macos_gui/releases)
+下载 `ArchiveDesk-1.1.0-beta.9-universal.dmg`，退出旧版后打开磁盘映像，把 ArchiveDesk 拖入“应用程序”。发布页也提供应用 ZIP、源码 ZIP 和 SHA-256 校验文件。[下载 1.1.0-beta.9](https://github.com/HachiMiku39/rar_for_macos_gui/releases/tag/v1.1.0-beta.9) · [全部版本](https://github.com/HachiMiku39/rar_for_macos_gui/releases)
 
 **1.0 正式版：** 采用圆角底板、透明留白的新 Dock 图标。CPU 主指标显示本软件占整机逻辑核心的比例（0–100%），另列活动监视器口径的进程 CPU（单核心满载为 100%，多核可超过 100%）。两项均统计 ArchiveDesk + 当前引擎，不包括其他应用。更新时先退出旧版本，再替换 Applications 中的应用。
 
 **1.1 为测试版，尚未经过 Developer ID 签名和 Apple 公证。** 安装包仅有本地 ad-hoc 签名，不代表 Apple 已审核，也不是 Developer ID 分发签名。如果 macOS 阻止打开，可用 Xcode 从源码构建；不需要关闭系统安全保护。旧 1.0 正式版也未经过公证。
 
-## 1.0 功能
+## 常用功能
 
 压缩、解压、批量解压及归档测试开始时自动打开独立进度窗口，显示阶段百分比、CPU、RAM、磁盘读写速度、目标卷占用、用时及取消。任务结束保留结果；关闭窗口只隐藏，可从“工具 → 任务进度”或主窗口底部再次打开。
 
-- **批量解压与队列**：拖入多个压缩包，或“工具 → 批量解压”。逐个解压到同名目录；失败继续后续任务，支持排序、移除、取消整队。分卷只选首卷。
+- **批量解压与队列**支持拖入多个压缩包，按同名目录解压。可以排序、移除、重试失败项或取消整队。支持选首卷或同时选中同组分卷。
 - **同名处理**：逐个覆盖、全部覆盖、不覆盖或取消，也可将不覆盖应用到当前压缩包的全部冲突。覆盖保留原文件旁置备份；暂存模式另有重命名／更新策略。
 - **SHA-256 / MD5 面板**：工具 → 文件校验；流式计算、复制、粘贴预期值比对，以及导入 GNU 格式校验清单。MD5 仅用于旧值兼容，不作安全认证。
-- **原生 Quick Look**：选中文件 → 工具／右键 → 快速查看。文件名列支持把单个普通文件拖到 Finder。均先安全提取临时副本，上限 512 MiB，不支持文件夹拖出或嵌套归档预览。
+- **快速查看和拖出**可从文件名列拖出目录或多个文件，多选时按归档名创建文件夹并保留层次。拖出合计上限 512 MiB，超限请使用“解压所选项”。Quick Look 关闭时清理临时副本。暂不支持嵌套归档预览。
 - **旧 ZIP 文件名编码**：Auto、UTF-8、GB18030、GBK、CP932、Big5、CP437、CP949。手动选择会重新读取列表；解压使用同一编码。该模式暂时只读，不编辑原包。
 - **创建 TAR、tar.gz、tar.xz**：保留普通 Unix 权限、执行位、修改时间。此类创建不带密码、分卷、ACL 或扩展属性。
 - **自定义分卷**：RAR5 / ZIP / 7z，1–4096 MiB，可输入 MiB 或 GiB，最大 4 GiB。分卷保存到新文件夹；ZIP 使用 7-Zip 的 `.zip.001` 分割形式，不是传统 `.z01`。FAT32 目标请选不超过 4095 MiB。
@@ -114,7 +121,7 @@ ARCHIVEDESK_TEST_ZIP_HELPER="$PWD/Resources/Tools/ArchiveDeskZIP" swift test
 
 ## 边界与许可
 
-1.0 尚无安全沙箱、暂停／断点续传、Finder 右键扩展、文件夹拖出或 100 GB 全场景验证。一般解压拒绝链接、特殊文件及大小写／Unicode 路径冲突；不承诺所有格式变体可用。取消可能保留已经完成的文件；临时文件清理不是安全擦除。不要将它当作已通过安全审计的恶意文件分析环境。
+当前版本未开启 App Sandbox，未完成 100 GB 全场景验证。暂停限当前引擎进程，退出应用后无法续传。Finder 入口通过 macOS 服务提供。一般解压拒绝链接、特殊文件及大小写或 Unicode 路径冲突。直接解压取消后可能留下部分输出。临时文件清理不提供安全擦除。
 
 7-Zip 26.03 的许可和完整对应源码在 [Resources/ThirdParty](Resources/ThirdParty)。手动 ZIP 编码通过独立适配器调用系统 libarchive；不打包系统库。项目与 RARLAB / WinRAR 无隶属关系。
 
@@ -122,6 +129,6 @@ ARCHIVEDESK_TEST_ZIP_HELPER="$PWD/Resources/Tools/ArchiveDeskZIP" swift test
 
 ## English / 日本語
 
-Native macOS archive manager with batch extraction, checksums, Quick Look, legacy ZIP encodings and TAR creation. Version 1.1.0-beta.3 (build 18) adds media previews, encrypted-entry password prompts and session-only history. Universal macOS 14+; ad-hoc signed, without Developer ID signing or notarization. RAR creation requires a separately acquired RARLAB CLI. Switch languages in Settings.
+ArchiveDesk 1.1.0-beta.9 (build 25) adds independent windows, Finder extraction services, faster listings, failed-job retries and named compression profiles. Universal for macOS 14+. Ad-hoc signed, without Developer ID signing or notarization. RAR creation, repair and comments require a separately acquired RARLAB CLI. Switch languages in Settings.
 
-一括展開、チェックサム、Quick Look、旧 ZIP 文字コード、TAR 作成に対応した macOS ネイティブアプリです。1.1.0-beta.3（build 18）はメディアプレビュー、暗号化ファイルのパスワード入力、終了時の閲覧履歴消去に対応します。Universal 対応ですが Developer ID 署名・公証は未実施です。RAR 作成には別途 RARLAB CLI が必要です。
+ArchiveDesk 1.1.0-beta.9（ビルド 25）は独立したウインドウ、Finder サービス、一覧表示の高速化、失敗した処理の再試行、複数の圧縮プリセットに対応します。macOS 14 以降の Universal アプリです。Developer ID 署名・公証は未実施です。RAR の作成、修復、コメント編集には別途 RARLAB CLI が必要です。

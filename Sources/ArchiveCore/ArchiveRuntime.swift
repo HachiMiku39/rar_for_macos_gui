@@ -181,26 +181,101 @@ final class ListingDecoder {
     private let backend: Backend
     private let limit: Int
     init(backend: Backend, limit: Int) { self.backend = backend; self.limit = limit }
+
+    // Common 7zz records are decoded once. Preserve the bounded raw record for
+    // unfamiliar fields, RAR, embedded newlines and nonstandard separators.
+    private var fields: [String: String] = [:]
+    private var fallback = false
     func feed(_ data: Data) throws {
         pending.append(data)
-        while let end = pending.firstIndex(of: 10) {
-            let line = String(decoding: pending[..<end], as: UTF8.self).trimmingCharacters(in: .newlines)
-            pending.removeSubrange(...end)
+        var start = pending.startIndex
+        while let end = pending[start...].firstIndex(of: 10) {
+            var line = String(decoding: pending[start..<end], as: UTF8.self)
+            if !line.isEmpty && (line.utf8.last.map { $0 < 32 } == true || line.utf8.first.map { $0 < 32 } == true || !line.utf8.allSatisfy({ $0 < 128 })) {
+                line = line.trimmingCharacters(in: .newlines)
+            }
+            start = end + 1
             if line == "Encrypted = +" || line == "Locked = +" || line == "Multivolume = +" || line.hasPrefix("Volumes = ") || line.contains("7zAES") || line.contains("AES-") {
-                // Editing decisions must not depend on the bounded display log.
                 if safetyFlags.count < 128 { safetyFlags.insert(line) }
             }
-            if line.isEmpty { try flush() } else { record += line + "\n" }
+            if line.isEmpty {
+                try flush()
+            } else {
+                record += line + "\n"
+                if backend == .sevenZip && !fallback { index(line) }
+            }
             guard record.utf8.count <= 1_048_576 else { throw ArchiveError.invalid("Archive listing record is too large.") }
         }
+        pending.removeSubrange(..<start)
         guard pending.count <= 1_048_576 else { throw ArchiveError.invalid("Archive listing line is too large.") }
     }
-    private func flush() throws {
-        let parsed = ArchiveCommands.parse(record, backend: backend)
-        guard entries.count <= limit - parsed.count else { throw ArchiveError.invalid("Archive entry index exceeds the current memory budget.") }
-        entries += parsed; record = ""
+    private func index(_ line: String) {
+        // The reference parser splits on CharacterSet.newlines even inside
+        // fields we normally discard, including comments.
+        if line.utf8.contains(where: { $0 < 32 || $0 == 0xc2 || $0 == 0xe2 }),
+           line.rangeOfCharacter(from: .newlines) != nil { fallback = true; return }
+        guard let eq = line.utf8.firstIndex(of: 61) else { fallback = true; return }
+        let bytes = line.utf8
+        guard eq > bytes.startIndex, bytes[bytes.index(before: eq)] == 32,
+              bytes.index(after: eq) < bytes.endIndex, bytes[bytes.index(after: eq)] == 32 else { fallback = true; return }
+        let key = String(decoding: bytes[..<bytes.index(before: eq)], as: UTF8.self)
+        switch key {
+        case "Packed Size", "Created", "Accessed", "Comment", "CRC", "Method", "Characteristics", "Host OS", "Version", "Volume Index", "Offset":
+            return
+        case "Path", "Size", "Modified", "Folder", "Attributes", "Encrypted":
+            if fields[key] != nil { fallback = true; return }
+            let raw = bytes[bytes.index(eq, offsetBy: 2)...]
+            fields[key] = String(decoding: raw, as: UTF8.self)
+        default: fallback = true
+        }
     }
-    func finish() throws { if !pending.isEmpty { record += String(decoding: pending, as: UTF8.self); pending = Data() }; try flush() }
+    private func flush() throws {
+        defer { record = ""; fields.removeAll(keepingCapacity: true); fallback = false }
+        if backend == .sevenZip, !fallback, let path = fields["Path"], !path.isEmpty {
+            guard entries.count < limit else { throw ArchiveError.invalid("Archive entry index exceeds the current memory budget.") }
+            entries.append(ArchiveCommands.entry(path: path, fields: fields, hasLinkField: false))
+        } else {
+            let parsed = ArchiveCommands.parse(record, backend: backend)
+            guard entries.count <= limit - parsed.count else { throw ArchiveError.invalid("Archive entry index exceeds the current memory budget.") }
+            entries += parsed
+        }
+    }
+    func finish() throws {
+        if !pending.isEmpty {
+            record += String(decoding: pending, as: UTF8.self)
+            guard record.utf8.count <= 1_048_576 else { throw ArchiveError.invalid("Archive listing record is too large.") }
+            pending = Data()
+            fallback = true
+        }
+        try flush()
+    }
+}
+
+/// Estimate only a moving phase. Do not extrapolate across helpers, pauses,
+/// regressions, or a prolonged gap in engine updates.
+public struct PhaseEstimate {
+    private var phase = ""
+    private var points: [(time: TimeInterval, fraction: Double)] = []
+    public init() {}
+    public func isStale(at time: TimeInterval) -> Bool {
+        guard let last = points.last else { return false }
+        return time - last.time > 15
+    }
+    public mutating func update(_ value: Double?, phase: String, at time: TimeInterval) -> Int? {
+        guard let value, value.isFinite, value >= 0, value < 1, time.isFinite else { points.removeAll(); return nil }
+        if phase != self.phase || isStale(at: time) || value < (points.last?.fraction ?? 0) {
+            points.removeAll()
+        }
+        self.phase = phase
+        if value != points.last?.fraction { points.append((time, value)) }
+        while points.count > 2, time - points[1].time > 20 { points.removeFirst() }
+        if points.count > 128 { points.removeFirst(points.count - 128) }
+        guard let start = points.first, let end = points.last, end.time - start.time >= 2,
+              end.fraction - start.fraction >= 0.01 else { return nil }
+        let seconds = (1 - value) * (end.time - start.time) / (end.fraction - start.fraction)
+        guard seconds.isFinite, seconds > 0, seconds < 30 * 86400 else { return nil }
+        return Int(seconds.rounded(.up))
+    }
 }
 
 /// POSIX launch boundary: no NSTask/Objective-C exception can abort the GUI here.
@@ -210,6 +285,8 @@ public final class CLIRunner: @unchecked Sendable {
     private var activeRunID: UUID?
     private var pid: pid_t = 0
     private var cancelled = false
+    private var paused = false
+    private var readyForPause = false
     private var cancelAt: Date?
     private var observer: ((ArchiveTaskSnapshot) -> Void)?
     public func resourceCounters() -> [String: ResourceCounters] {
@@ -224,6 +301,20 @@ public final class CLIRunner: @unchecked Sendable {
         set { lock.withLock { observer = newValue } }
     }
     public init() {}
+    /// Signal only the private process group created by this run. The same lock
+    /// serializes waitpid, cancellation, and launch, so a stale UI event is inert.
+    public func canPause(_ runID: UUID) -> Bool {
+        lock.withLock { activeRunID == runID && pid > 0 && readyForPause && !cancelled }
+    }
+    @discardableResult public func setPaused(_ value: Bool, for runID: UUID) -> Bool {
+        lock.withLock {
+            guard activeRunID == runID, pid > 0, readyForPause, !cancelled else { return false }
+            guard value != paused else { return true }
+            guard kill(-pid, value ? SIGSTOP : SIGCONT) == 0 else { return false }
+            paused = value
+            return true
+        }
+    }
     public func cancel() {
         cancel(runID: nil)
     }
@@ -232,14 +323,22 @@ public final class CLIRunner: @unchecked Sendable {
             guard let activeRunID, runID == nil || activeRunID == runID else { return }
             cancelled = true
             if cancelAt == nil { cancelAt = Date() }
-            if pid > 0 { kill(-pid, SIGTERM) }
+            if pid > 0 {
+                if paused { kill(-pid, SIGCONT); paused = false }
+                kill(-pid, SIGTERM)
+            }
         }
     }
-    public func run(executable: String, arguments: [String], directory: URL? = nil, password: String = "", outputFile: URL? = nil, outputLimit: Int? = nil, diskGuard: URL? = nil, update: @escaping (String, String) -> Void) async throws -> CLIResult {
+    public func run(executable: String, arguments: [String], directory: URL? = nil, password: String = "", outputFile: URL? = nil, outputLimit: Int? = nil, diskGuard: URL? = nil, expectedOutputBytes: UInt64? = nil, update: @escaping (String, String) -> Void) async throws -> CLIResult {
         try Task.checkCancellation()
         // Official macOS 7zz does not implement legacy Windows code pages.
         // Use an isolated system-libarchive adapter consistently for both listing and extraction.
         let manualZIP = arguments.prefix(while: { $0 != "--" }).contains { $0.hasPrefix("-mcp=") }
+        var command = arguments
+        if manualZIP, arguments.first == "x", outputFile == nil, let expectedOutputBytes, expectedOutputBytes > 0 {
+            command.insert("-ad-total=\(expectedOutputBytes)", at: 1)
+        }
+        let arguments = command
         let executable = manualZIP ? (ProcessInfo.processInfo.environment["ARCHIVEDESK_TEST_ZIP_HELPER"] ?? Bundle.main.resourceURL?.appendingPathComponent("Tools/ArchiveDeskZIP").path ?? "") : executable
         _ = try ArchiveCommands.passwordSwitch(password)
         guard executable.hasPrefix("/"), !executable.contains("\0"), arguments.allSatisfy({ !$0.contains("\0") }),
@@ -255,7 +354,9 @@ public final class CLIRunner: @unchecked Sendable {
         let runID = UUID()
         let reserved = lock.withLock { () -> Bool in
             guard activeRunID == nil else { return false }
-            activeRunID = runID; cancelled = false; cancelAt = nil; return true
+            activeRunID = runID; cancelled = false; cancelAt = nil
+            paused = false; readyForPause = false
+            return true
         }
         guard reserved else { throw ArchiveError.invalid("An engine task is already running.") }
         return try await withTaskCancellationHandler(operation: {
@@ -300,7 +401,17 @@ public final class CLIRunner: @unchecked Sendable {
         try checked(posix_spawn_file_actions_adddup2(&actions, out.1, STDOUT_FILENO))
         try checked(posix_spawn_file_actions_adddup2(&actions, err.1, STDERR_FILENO))
         for fd in fds { try checked(posix_spawn_file_actions_addclose(&actions, fd)) }
-        if let directory { try checked(posix_spawn_file_actions_addchdir_np(&actions, directory.path)) }
+        if let directory {
+            #if compiler(>=6.2)
+            if #available(macOS 26, *) {
+                try checked(posix_spawn_file_actions_addchdir(&actions, directory.path))
+            } else {
+                try checked(posix_spawn_file_actions_addchdir_np(&actions, directory.path))
+            }
+            #else
+            try checked(posix_spawn_file_actions_addchdir_np(&actions, directory.path))
+            #endif
+        }
         var mask = sigset_t(), defaults = sigset_t()
         sigemptyset(&mask); sigemptyset(&defaults)
         for signal in [SIGTERM, SIGINT, SIGPIPE] { sigaddset(&defaults, signal) }
@@ -318,7 +429,6 @@ public final class CLIRunner: @unchecked Sendable {
             try checked(posix_spawn(&child, executable, &actions, &attributes, &args, &env))
             pid = child
         }
-        state.state = .running; observe?(state)
         closeFD(out.1); closeFD(err.1); closeFD(input.0)
         _ = fcntl(input.1, F_SETNOSIGPIPE, 1)
         if !password.isEmpty {
@@ -327,6 +437,8 @@ public final class CLIRunner: @unchecked Sendable {
             _ = bytes.withUnsafeBytes { Darwin.write(input.1, $0.baseAddress, $0.count) }
         }
         closeFD(input.1)
+        lock.withLock { readyForPause = outputFile == nil && ["a", "x", "t", "-cf"].contains(state.operation) }
+        state.state = .running; observe?(state)
         for fd in [out.0, err.0] { _ = fcntl(fd, F_SETFL, O_NONBLOCK) }
         var binaryFD: Int32 = -1, partial: URL?, committed = false
         var failure: String?
@@ -345,6 +457,7 @@ public final class CLIRunner: @unchecked Sendable {
         var stdout = Data(), stderr = Data(), buffer = [UInt8](repeating: 0, count: 65_536)
         var eofOut = false, eofErr = false, reaped = false, waitStatus: Int32 = 0
         var lastUpdate = Date.distantPast, lastMonitor = Date.distantPast, exitedAt: Date?
+        var reportedRead: UInt64 = 0
         func text(_ bytes: Data) -> String {
             let s = String(decoding: bytes, as: UTF8.self)
             return password.isEmpty ? s : s.replacingOccurrences(of: password, with: "••••")
@@ -404,7 +517,10 @@ public final class CLIRunner: @unchecked Sendable {
                     else { stdout.append(data); if stdout.count > 524_288 { stdout.removeFirst(stdout.count - 524_288) } }
                 }
             }
-            if now.timeIntervalSince(lastUpdate) >= 0.2 {
+            // Do not repeatedly decode/publish an unchanged diagnostic buffer
+            // while the helper is paused or silent. Resource sampling is independent.
+            if state.bytesRead != reportedRead, now.timeIntervalSince(lastUpdate) >= 0.2 {
+                reportedRead = state.bytesRead
                 lastUpdate = now
                 if password.isEmpty { update(text(stdout), text(stderr)) }
                 observe?(state)
@@ -414,7 +530,8 @@ public final class CLIRunner: @unchecked Sendable {
             if !reaped || !eofOut || !eofErr {
                 // A closed pipe is always readable; polling it causes an idle CPU spin.
                 var p = [pollfd(fd: eofOut ? -1 : out.0, events: Int16(POLLIN), revents: 0), pollfd(fd: eofErr ? -1 : err.0, events: Int16(POLLIN), revents: 0)]
-                _ = poll(&p, 2, 20)
+                let pollTimeout: Int32 = lock.withLock { paused ? 200 : 20 }
+                _ = poll(&p, 2, pollTimeout)
             }
         }
         if failure == nil { do { try listing?.finish() } catch { failure = error.localizedDescription } }
@@ -434,6 +551,15 @@ public final class CLIRunner: @unchecked Sendable {
         }
         let a = text(stdout) + (listing.map { text(Data(("\n" + $0.safetyFlags.sorted().joined(separator: "\n")).utf8)) } ?? ""), b = text(stderr) + (failure.map { "\n" + $0 } ?? "")
         update(a, b)
+        // A fast writer can exhaust the volume between two free-space polls.
+        // Keep the engine diagnostic in the log and report the actionable cause.
+        if !wasCancelled || failure != nil, status != 0 || failure != nil,
+           let location = diskGuard ?? outputFile?.deletingLastPathComponent(),
+           (failure == "Not enough disk space. The task stopped safely." ||
+            b.contains("errno=28 : No space left on device") ||
+            (DiskSpace.available(at: location).map { $0 < DiskSpace.reserve } ?? false)) {
+            throw ArchiveError.invalid("Not enough disk space. The task stopped safely.")
+        }
         // Once the final name is published, cancellation cannot undo this output.
         let totals = arguments.first == "x" && outputFile == nil
             ? ExtractionTotals(output: stdout, zipAdapter: arguments.prefix(while: { $0 != "--" }).contains { $0.hasPrefix("-mcp=") }) : nil

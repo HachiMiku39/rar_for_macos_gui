@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <time.h>
 #include <unistd.h>
 #include <locale.h>
 #include <limits.h>
@@ -164,10 +165,18 @@ int main(int argc, char **argv) {
     if (argc < 5 || (strcmp(argv[1], "l") && strcmp(argv[1], "x"))) return fail(NULL, "Unsupported ZIP adapter command");
     const int listing = !strcmp(argv[1], "l");
     const char *encoding = NULL, *destination = NULL; int index = 2, toStdout = 0;
+    uint64_t plannedBytes = 0, nextReport = 0;
+    int lastPercent = -1;
     struct path_list included = {0}, excluded = {0};
     for (; index < argc && strcmp(argv[index], "--"); ++index) {
         const char *p = argv[index];
         if (!strncmp(p, "-mcp=", 5)) encoding = charset(p + 5);
+        else if (!strncmp(p, "-ad-total=", 10)) {
+            char *end = NULL;
+            errno = 0;
+            plannedBytes = strtoull(p + 10, &end, 10);
+            if (errno || !plannedBytes || !end || *end || p[10] == '-') return fail(NULL, "Invalid ZIP progress total");
+        }
         else if (!strncmp(p, "-o", 2)) destination = p + 2;
         else if (!strcmp(p, "-so")) toStdout = 1;
         else if (!strncmp(p, "-i@", 3) || !strncmp(p, "-x@", 3)) {
@@ -244,6 +253,20 @@ int main(int argc, char **argv) {
             if (toStdout) { if (fwrite(buffer, 1, (size_t)n, stdout) != (size_t)n) return fail(NULL, "Cannot write ZIP stream"); }
             else if (output < 0 || write_bytes(output, buffer, (size_t)n)) return fail(NULL, "Cannot write ZIP file");
             done += n;
+            // The parent already accounted for selected and skipped entries.
+            // Only emit percentages on stderr, never secrets or file names.
+            if (plannedBytes && writer) {
+                uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+                if (now >= nextReport) {
+                    nextReport = now + 200000000ULL;
+                    uint64_t processed = writtenBytes + (uint64_t)done;
+                    int percent = processed >= plannedBytes ? 99 : (int)(100.0 * (double)processed / (double)plannedBytes);
+                    if (percent > lastPercent && percent < 100) {
+                        fprintf(stderr, "%d%%\r", percent);
+                        lastPercent = percent;
+                    }
+                }
+            }
         }
         if (n < 0 || (!directory && done != size)) return fail(a, "ZIP integrity or size check failed");
         if (output >= 0) {
@@ -258,6 +281,7 @@ int main(int argc, char **argv) {
     if (writer && archive_write_close(writer) != ARCHIVE_OK) return fail(writer, "Cannot finish ZIP output");
     if (writer) printf("Everything is Ok\n\nFiles: %llu\nSize: %llu\n", (unsigned long long)writtenFiles, (unsigned long long)writtenBytes);
     if (fflush(stdout)) return fail(NULL, "Cannot flush ZIP output");
+    if (writer && plannedBytes && writtenBytes == plannedBytes) fprintf(stderr, "100%%\r");
     archive_read_free(a); if (writer) archive_write_free(writer);
     if (root >= 0) close(root);
     for (size_t i = 0; i < included.count; ++i) free(included.names[i]);

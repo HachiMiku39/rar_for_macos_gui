@@ -21,7 +21,7 @@ public struct RecentArchiveHistory {
 }
 
 public enum ArchiveEdit {
-    case add([URL]), delete([String]), rename(String, String)
+    case add([URL]), delete([String]), rename(String, String), comment(String)
 }
 
 /// Editing is deliberately limited to plain, single-volume archives. Work never
@@ -87,13 +87,19 @@ public enum ArchiveEditor {
         let switches = isRAR ? ["-cfg-", "-idc"] : ["-spd", "-sccUTF-8"]
         var expected = Set(entries.map(\.path)), addedPaths = Set<String>()
         switch edit {
+        case .comment(let text):
+            guard isRAR else { throw ArchiveError.invalid("Archive comments require a RAR archive.") }
+            try await RARUtilities.writeComment(text, to: copy, executable: rar, runner: runner, update: update)
         case .delete(let paths):
             try ArchiveCommands.literalSelection(paths)
-            guard !paths.isEmpty, paths.allSatisfy({ path in expected.contains(path) || expected.contains(where: { $0.hasPrefix(path + "/") }) }) else { throw ArchiveError.invalid("Select files to edit.") }
-            let targets = entries.filter { item in paths.contains(item.path) || paths.contains(where: { item.path.hasPrefix($0 + "/") }) }.map(\.path)
+            guard !paths.isEmpty else { throw ArchiveError.invalid("Select files to edit.") }
+            let targets = try ArchiveSelection.match(entries, selection: ArchiveSelection.paths(paths)).map(\.path)
             guard !targets.isEmpty, targets.count < entries.count else { throw ArchiveError.invalid("Keep at least one item in the archive.") }
             try ArchiveCommands.literalSelection(targets)
-            _ = try await run(engine, ["d"] + switches + ["--", copy.path] + targets)
+            let args = ["d"] + switches + ["--", copy.path] + targets
+            _ = try await ArchivePathLists.run(args, operandCount: targets.count, format: isRAR ? .rar : .sevenZip) {
+                try await run(engine, $0)
+            }
             expected.subtract(targets)
         case .rename(let old, let name):
             let target = try renameDestination(old, name: name, entries: entries)
@@ -136,10 +142,14 @@ public enum ArchiveEditor {
                 if v.isRegularFile == true { addedPaths.insert(path) }
             }
             try PackageInspector.validate(files)
-            let merged = entries.filter { original in !files.contains(where: { $0.path == original.path }) } + files
+            let incoming = Set(files.map(\.path))
+            let merged = entries.filter { !incoming.contains($0.path) } + files
             try PackageInspector.validate(merged)
             expected.formUnion(addedPaths)
-            _ = try await run(engine, ["a"] + switches + (isRAR ? ["-r"] : ["-sse"]) + ["--", copy.path] + inputs.map { "./" + $0.lastPathComponent }, at: payload)
+            let args = ["a"] + switches + (isRAR ? ["-r"] : ["-sse"]) + ["--", copy.path] + inputs.map { "./" + $0.lastPathComponent }
+            _ = try await ArchivePathLists.run(args, operandCount: inputs.count, format: isRAR ? .rar : .sevenZip) {
+                try await run(engine, $0, at: payload)
+            }
         }
         _ = try await run(sevenZip, ArchiveCommands.test(copy, password: "", using: .sevenZip))
         let result = try await run(sevenZip, ArchiveCommands.list(copy, password: "", using: .sevenZip))
@@ -298,6 +308,12 @@ public enum ArchiveCreator {
         try fm.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? fm.removeItem(at: stage) }
         let staged = stage.appendingPathComponent(output.lastPathComponent)
+        func publishSingle() throws -> URL {
+            try ExtractionSafety.publishNewArchive(staged, to: output) { done, total in
+                phase("Publishing files", total > 0 ? Double(done) / Double(total) : 1)
+            }
+            return output
+        }
         if options.format.isTar {
             let tar = options.format == .tar ? staged : stage.appendingPathComponent(output.deletingPathExtension().lastPathComponent)
             var tarOptions = options; tarOptions.format = .tar
@@ -307,7 +323,9 @@ public enum ArchiveCreator {
                 guard result.status == 0 else { throw ArchiveError.invalid("TAR creation or verification failed. Check the task log.") }
             }
             phase("Creating TAR", nil)
-            try require(try await runner.run(executable: "/usr/bin/tar", arguments: tarArgs, directory: inputs.first?.deletingLastPathComponent(), diskGuard: stage, update: update))
+            try require(try await ArchivePathLists.run(tarArgs, operandCount: inputs.count, format: .tar) {
+                try await runner.run(executable: "/usr/bin/tar", arguments: $0, directory: inputs.first?.deletingLastPathComponent(), diskGuard: stage, update: update)
+            })
             if options.format != .tar {
                 phase("Compressing", nil)
                 let type = options.format == .tarGzip ? "gzip" : "xz"
@@ -319,8 +337,7 @@ public enum ArchiveCreator {
                 if options.format != .tar { try require(try await runner.run(executable: executable, arguments: ArchiveCommands.test(staged, password: "", using: .sevenZip), diskGuard: stage, update: update)) }
             }
             try Task.checkCancellation(); phase("Publishing files", nil)
-            _ = try ExtractionSafety.copyVerifiedFile(staged, to: output, replacing: false) { done, total in phase("Publishing files", total > 0 ? Double(done) / Double(total) : nil) }
-            return output
+            return try publishSingle()
         }
         var creationOptions = options
         creationOptions.testAfter = false // Verification is a separate visible phase, not a duplicate RAR -t pass.
@@ -331,7 +348,9 @@ public enum ArchiveCreator {
             guard result.status == 0 else { throw ArchiveError.details("Engine exit code {0}. Check stderr/stdout. If the password is wrong, enter it and reload.", [String(result.status)]) }
         }
         phase("Compressing", nil)
-        try checked(try await runner.run(executable: executable, arguments: args, directory: inputs.first?.deletingLastPathComponent(), password: password, diskGuard: stage, update: update))
+        try checked(try await ArchivePathLists.run(args, operandCount: inputs.count, format: options.format) {
+            try await runner.run(executable: executable, arguments: $0, directory: inputs.first?.deletingLastPathComponent(), password: password, diskGuard: stage, update: update)
+        })
         let generated = try fm.contentsOfDirectory(at: stage, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey])
             .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
         guard !generated.isEmpty else { throw ArchiveError.invalid("No archive output was produced.") }
@@ -353,10 +372,7 @@ public enum ArchiveCreator {
             guard renamex_np(stage.path, folder.path, UInt32(RENAME_EXCL)) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
             phase("Publishing files", 1); return folder
         }
-        _ = try ExtractionSafety.copyVerifiedFile(staged, to: output, replacing: false) { bytes, total in
-            phase("Publishing files", total > 0 ? Double(bytes) / Double(total) : nil)
-        }
-        return output
+        return try publishSingle()
     }
 }
 

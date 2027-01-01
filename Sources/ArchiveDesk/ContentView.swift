@@ -173,10 +173,14 @@ struct ContentView: View {
                     } label: { Label(language.text("Edit Archive"), systemImage: "square.and.pencil") }
                     .disabled(!model.canEdit)
                     Menu {
+                        Button(language.text("Repair RAR Archive…")) { model.repairRAR() }
+                        Button(language.text("RAR Comment…")) { model.openRARComment() }
+                            .disabled(!model.canEdit)
+                        Divider()
                         Button(language.text("Add 3% Recovery Record…")) { model.recovery("rr3p") }
                         Button(language.text("Create 10% Recovery Volumes…")) { model.recovery("rv10p") }
                     } label: { Label(language.text("Recovery Data"), systemImage: "cross.case") }
-                    .disabled(model.archive?.pathExtension.lowercased() != "rar")
+                    .disabled(model.busy || model.archive?.pathExtension.lowercased() != "rar")
                 } label: {
                     Label(language.text("Archive Browser"), systemImage: "ellipsis.circle")
                 }
@@ -218,6 +222,11 @@ struct ContentView: View {
             CreateView().environmentObject(model).environmentObject(language).environment(\.locale, language.locale)
                 .archiveTheme(miku: model.usesMikuTheme).preferredColorScheme(model.colorScheme)
                 .frame(width: sheetWidth(660), height: sheetHeight(600))
+        }
+        .sheet(item: $model.rarCommentDraft, onDismiss: model.finishRARComment) { draft in
+            RARCommentView(draft: draft).environmentObject(model).environmentObject(language).environment(\.locale, language.locale)
+                .archiveTheme(miku: model.usesMikuTheme).preferredColorScheme(model.colorScheme)
+                .frame(width: sheetWidth(570), height: sheetHeight(390))
         }
         .sheet(isPresented: $model.showExtraction) {
             ExtractionOptionsView().environmentObject(model).environmentObject(language).environment(\.locale, language.locale)
@@ -297,7 +306,7 @@ struct ContentView: View {
 
     private func navigationBar(for archive: URL) -> some View {
         let components = model.directory.isEmpty ? [String]() : model.directory.split(separator: "/").map(String.init)
-        let totalSize = ByteCountFormatter.string(fromByteCount: Int64(min(model.totalUncompressedBytes, UInt64(Int64.max))), countStyle: .file)
+        let totalSize = ByteCountFormatter.string(fromByteCount: Int64(clamping: model.totalUncompressedBytes), countStyle: .file)
         return HStack(spacing: 12) {
             ArchiveBoxIcon.open
                 .frame(width: 25, height: 25)
@@ -335,23 +344,29 @@ struct ContentView: View {
             Spacer(minLength: 8)
             HStack(spacing: 6) {
                 Text(language.text("{0} items", String(model.visibleTotal)))
-                if model.totalUncompressedBytes > 0 {
-                    Text("·").foregroundStyle(.tertiary)
-                    Text(totalSize)
-                }
+                if model.preparingRows { ProgressView().controlSize(.mini) }
             }
             .font(.caption.weight(.medium)).monospacedDigit().foregroundStyle(.secondary)
             .padding(.horizontal, 10).padding(.vertical, 5)
             .background(.quaternary.opacity(0.65), in: Capsule())
+            .help(language.text("Entire archive: {0}", totalSize))
             ControlGroup {
+                Button { model.goBack() } label: { Label(language.text("Back"), systemImage: "chevron.left") }
+                    .disabled(model.backPaths.isEmpty).help(language.text("Back")).keyboardShortcut("[", modifiers: .command)
+                Button { model.goForward() } label: { Label(language.text("Forward"), systemImage: "chevron.right") }
+                    .disabled(model.forwardPaths.isEmpty).help(language.text("Forward")).keyboardShortcut("]", modifiers: .command)
                 Button { model.goUp() } label: { Label(language.text("Up One Level"), systemImage: "chevron.up") }
-                    .disabled(model.directory.isEmpty).help(language.text("Up One Level"))
+                    .disabled(model.directory.isEmpty).help(language.text("Up One Level")).keyboardShortcut(.upArrow, modifiers: .command)
                 Button { model.navigate("") } label: { Label(language.text("Archive Root"), systemImage: "house") }
                     .help(language.text("Archive Root"))
             }
             .labelStyle(.iconOnly)
             .controlSize(.small)
-            Button(language.text("Open Selected Item")) { if let item = model.selectedEntry { model.activate(item) } }
+            Button { if let item = model.selectedEntry { model.activate(item) } } label: {
+                Label(language.text("Open Selected Item"), systemImage: "arrow.up.forward.app")
+            }
+                .labelStyle(.iconOnly)
+                .help(language.text("Open Selected Item"))
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
                 .disabled(model.selectedEntry == nil || model.selectedEntry?.category == "Archive")
@@ -370,9 +385,18 @@ struct ContentView: View {
                 .fill(model.busy ? Color.orange : Color.secondary.opacity(0.55))
                 .frame(width: 6, height: 6)
                 .accessibilityHidden(true)
-            Text(language.text(model.status)).font(.caption).lineLimit(2)
+            if !model.busy && !model.selection.isEmpty {
+                Text(language.text("{0} selected · {1}", String(model.selection.count), model.selectionSize.map { ByteCountFormatter.string(fromByteCount: Int64(clamping: $0), countStyle: .file) } ?? "…"))
+                    .font(.caption).monospacedDigit()
+            } else {
+                Text(language.text(model.status)).font(.caption).lineLimit(2)
+                if !model.busy && !model.entries.isEmpty {
+                    Text(language.text("Entire archive: {0}", ByteCountFormatter.string(fromByteCount: Int64(clamping: model.totalUncompressedBytes), countStyle: .file)))
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
             if let task = model.engineTask, model.busy, task.state == .running {
-                Text(language.text(task.state.rawValue)).font(.caption).foregroundStyle(.secondary)
+                Text(language.text(model.pausedTask ? "Paused" : task.state.rawValue)).font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
             Button { showLog.toggle() } label: {
@@ -402,8 +426,8 @@ struct ContentView: View {
         default: return .secondary
         }
     }
-    private var nameColumn: some TableColumnContent<ArchiveEntry, Never> {
-        TableColumn(language.text("Name / Path")) { (item: ArchiveEntry) in
+    private var nameColumn: some TableColumnContent<ArchiveEntry, ArchiveSort> {
+        TableColumn(language.text("Name / Path"), sortUsing: ArchiveSort(.path)) { (item: ArchiveEntry) in
             HStack(spacing: 10) {
                 let iconColor = entryColor(for: item)
                 Image(systemName: item.symbol)
@@ -430,8 +454,8 @@ struct ContentView: View {
         }.width(min: 150)
     }
 
-    private var sizeColumn: some TableColumnContent<ArchiveEntry, Never> {
-        TableColumn(language.text("Size")) { (item: ArchiveEntry) in
+    private var sizeColumn: some TableColumnContent<ArchiveEntry, ArchiveSort> {
+        TableColumn(language.text("Size"), sortUsing: ArchiveSort(.size)) { (item: ArchiveEntry) in
             Group {
                 if item.isDirectory {
                     Text("—").foregroundStyle(.tertiary)
@@ -446,19 +470,19 @@ struct ContentView: View {
     private func entryTable(width: CGFloat) -> some View {
         Group {
             if width < 610 {
-                Table(model.visible, selection: $model.selection) {
+                Table(model.visible, selection: $model.selection, sortOrder: $model.sortOrder) {
                     nameColumn
                     sizeColumn
                 }
             } else {
-                Table(model.visible, selection: $model.selection) {
+                Table(model.visible, selection: $model.selection, sortOrder: $model.sortOrder) {
                     nameColumn
-                    TableColumn(language.text("Kind")) { (item: ArchiveEntry) in
+                    TableColumn(language.text("Kind"), sortUsing: ArchiveSort(.kind)) { (item: ArchiveEntry) in
                         Text(item.isDirectory || item.suffix.isEmpty ? language.text(item.category) : item.suffix.uppercased() + " · " + language.text(item.category))
                             .foregroundStyle(.secondary)
                     }.width(min: 105, ideal: 140)
                     sizeColumn
-                    TableColumn(language.text("Modified")) { (item: ArchiveEntry) in
+                    TableColumn(language.text("Modified"), sortUsing: ArchiveSort(.modified)) { (item: ArchiveEntry) in
                         Text(item.modified).monospacedDigit().lineLimit(1).foregroundStyle(.secondary).help(item.modified)
                     }.width(152)
                 }
@@ -625,6 +649,48 @@ private struct ArchiveWelcomeAction: View {
     }
 }
 
+private struct RARCommentView: View {
+    @EnvironmentObject private var model: Model
+    @EnvironmentObject private var language: AppLanguage
+    @Environment(\.dismiss) private var dismiss
+    @State private var text: String
+    @FocusState private var editing: Bool
+    let draft: Model.RARCommentDraft
+
+    init(draft: Model.RARCommentDraft) {
+        self.draft = draft
+        _text = State(initialValue: draft.text)
+    }
+
+    var body: some View {
+        let bytes = text.utf8.count
+        let invalid = bytes > 65_535 || text.contains("\0")
+        VStack(alignment: .leading, spacing: 12) {
+            Label(language.text("RAR Comment"), systemImage: "text.bubble")
+                .font(.title2.weight(.semibold))
+            Text(draft.archive.lastPathComponent).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
+            TextEditor(text: $text)
+                .font(.body).focused($editing)
+                .accessibilityLabel(language.text("RAR Comment"))
+                .padding(6).background(.background, in: RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(.quaternary))
+            HStack {
+                Text(language.text("Clear the text to remove the comment."))
+                Spacer()
+                Text(language.text("{0} / 65535 UTF-8 bytes", String(bytes))).monospacedDigit()
+                    .foregroundStyle(invalid ? Color.red : Color.secondary)
+            }.font(.caption).foregroundStyle(.secondary)
+            HStack {
+                Spacer()
+                Button(language.text("Cancel")) { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(language.text("Save Comment…")) { model.saveRARComment(text, draft: draft) }
+                    .buttonStyle(.borderedProminent).keyboardShortcut("s", modifiers: .command)
+                    .disabled(invalid || text == draft.text || !model.canEdit || model.archive != draft.archive)
+            }
+        }.padding(24).onAppear { editing = true }
+    }
+}
+
 struct ExtractionOptionsView: View {
     @EnvironmentObject var model: Model
     @EnvironmentObject var language: AppLanguage
@@ -739,7 +805,82 @@ struct CreateView: View {
     @State private var recovery = 0
     @State private var options = Self.savedProfile()
     @State private var profileSaved = false
+    @State private var profiles = Self.namedProfiles()
+    @State private var profileName = ""
+    @State private var namingProfile = false
+    @State private var deletingProfile: String?
     @State private var section = 0
+    private static let profilesKey = "namedCreationProfilesV1"
+    private static func namedProfiles() -> [String: CreationOptions] {
+        guard let data = UserDefaults.standard.data(forKey: profilesKey),
+              let values = try? JSONDecoder().decode([String: CreationOptions].self, from: data) else { return [:] }
+        return values.filter { (try? $0.value.validatedPatterns()) != nil }
+    }
+    private var trimmedName: String { profileName.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var profileNames: [String] { profiles.keys.sorted { $0.localizedStandardCompare($1) == .orderedAscending } }
+    private var existingName: String? { profiles.keys.first { $0.caseInsensitiveCompare(trimmedName) == .orderedSame } }
+    private var validName: Bool {
+        !trimmedName.isEmpty && trimmedName.count <= 48 && trimmedName.utf8.count <= 192 &&
+        trimmedName.rangeOfCharacter(from: .controlCharacters) == nil
+    }
+    private func storeProfile(_ value: CreationOptions?, named name: String) {
+        var next = profiles
+        next[name] = value
+        guard let data = try? JSONEncoder().encode(next) else { return }
+        UserDefaults.standard.set(data, forKey: Self.profilesKey)
+        profiles = next
+        profileSaved = value != nil
+    }
+    private var profilesMenu: some View {
+        Menu {
+            Button(language.text("Load Default Profile")) { options = Self.savedProfile(); profileSaved = false }
+            ForEach(profileNames, id: \.self) { name in
+                Button {
+                    if let value = profiles[name] { options = value; profileSaved = false }
+                } label: { Text(verbatim: name + "  ·  " + (profiles[name]?.format.title ?? "")) }
+            }
+            Divider()
+            Button(language.text("Save Profile As…")) { profileName = ""; namingProfile = true }
+                .disabled((try? options.validatedPatterns()) == nil)
+            Button(language.text("Save as Default Profile")) {
+                if (try? options.validatedPatterns()) != nil, let data = try? JSONEncoder().encode(options) {
+                    UserDefaults.standard.set(data, forKey: "creationProfileV1"); profileSaved = true
+                }
+            }.disabled((try? options.validatedPatterns()) == nil)
+            if !profiles.isEmpty {
+                Menu(language.text("Delete Profile…")) {
+                    ForEach(profileNames, id: \.self) { name in
+                        Button(role: .destructive) { deletingProfile = name } label: { Text(verbatim: name) }
+                    }
+                }
+            }
+        } label: { Label(language.text("Profiles"), systemImage: "slider.horizontal.3") }
+        .fixedSize()
+        .popover(isPresented: $namingProfile) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text(language.text("Save Profile As…")).font(.headline)
+                TextField(language.text("Profile Name"), text: $profileName)
+                if let name = existingName {
+                    Text(language.text("Replace the saved settings for “{0}”?", name)).foregroundStyle(.orange)
+                } else {
+                    Text(language.text("Use 1–48 characters. Only compression settings are saved.")).foregroundStyle(.secondary)
+                }
+                HStack {
+                    Spacer()
+                    Button(language.text("Cancel")) { namingProfile = false }.keyboardShortcut(.cancelAction)
+                    Button(language.text(existingName == nil ? "Save" : "Replace")) {
+                        storeProfile(options, named: existingName ?? trimmedName); namingProfile = false
+                    }.buttonStyle(.borderedProminent).disabled(!validName || (try? options.validatedPatterns()) == nil)
+                }
+            }.frame(width: 310).padding()
+        }
+        .alert(language.text("Delete profile “{0}”?", deletingProfile ?? ""),
+               isPresented: Binding(get: { deletingProfile != nil }, set: { if !$0 { deletingProfile = nil } }),
+               presenting: deletingProfile) { name in
+            Button(language.text("Delete"), role: .destructive) { storeProfile(nil, named: name) }
+            Button(language.text("Cancel"), role: .cancel) { }
+        }
+    }
     private static func savedProfile() -> CreationOptions {
         guard let data = UserDefaults.standard.data(forKey: "creationProfileV1"),
               let value = try? JSONDecoder().decode(CreationOptions.self, from: data),
@@ -759,11 +900,7 @@ struct CreateView: View {
                 }
                 Spacer()
                 Button(language.text("Reset Options")) { options = CreationOptions(); profileSaved = false }
-                Button(language.text("Save as Default Profile")) {
-                    if (try? options.validatedPatterns()) != nil, let data = try? JSONEncoder().encode(options) {
-                        UserDefaults.standard.set(data, forKey: "creationProfileV1"); profileSaved = true
-                    }
-                }.disabled((try? options.validatedPatterns()) == nil)
+                profilesMenu
             }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 6) {
@@ -869,6 +1006,7 @@ struct CreateView: View {
             }
         }.padding(22)
             .onDisappear { password = ""; confirmation = "" }
+            .onChange(of: options) { _, _ in profileSaved = false }
             .onChange(of: options.format) { _, format in if format.isTar { password = ""; confirmation = ""; split = false; recovery = 0 } }
     }
 }

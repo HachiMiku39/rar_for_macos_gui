@@ -36,7 +36,7 @@ public struct LanguagePack: Codable, Identifiable {
         guard pack.schemaVersion == 2, pack.sourceLanguage == "en", pack.id.range(of: "^[A-Za-z][A-Za-z0-9-]{1,39}$", options: .regularExpression) != nil,
               pack.locale.range(of: "^[A-Za-z]{2,8}([_-][A-Za-z0-9]{2,8})*$", options: .regularExpression) != nil,
               !pack.name.isEmpty, pack.name.count <= 80, !pack.name.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
-              pack.strings.count <= 512 else { throw PackError.invalid("Invalid language pack metadata.") }
+              pack.strings.count <= (reference?.strings.count ?? 4096) else { throw PackError.invalid("Invalid language pack metadata.") }
         for (key, value) in pack.strings {
             guard !key.isEmpty, key.count <= 8000, !value.isEmpty, value.count <= 8000,
                   !value.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) && $0 != "\n" && $0 != "\t" }),
@@ -45,16 +45,17 @@ public struct LanguagePack: Codable, Identifiable {
         }
         return pack
     }
+    private static let placeholders = try! NSRegularExpression(pattern: "\\{([0-9]+)\\}")
     private static func tokens(_ text: String) -> [String] {
-        let regex = try! NSRegularExpression(pattern: "\\{[0-9]+\\}")
-        return regex.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { Range($0.range, in: text).map { String(text[$0]) } }.sorted()
+        guard text.contains("{") else { return [] }
+        return placeholders.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { Range($0.range, in: text).map { String(text[$0]) } }.sorted()
     }
     public func text(_ key: String, fallback: LanguagePack?, values: [String] = []) -> String {
         let format = strings[key] ?? fallback?.strings[key] ?? key
         // Replace placeholders in one pass: user filenames containing {0} stay literal.
-        let regex = try! NSRegularExpression(pattern: "\\{([0-9]+)\\}")
+        guard !values.isEmpty, format.contains("{") else { return format }
         var result = format
-        for match in regex.matches(in: format, range: NSRange(format.startIndex..., in: format)).reversed() {
+        for match in Self.placeholders.matches(in: format, range: NSRange(format.startIndex..., in: format)).reversed() {
             guard let numberRange = Range(match.range(at: 1), in: format), let index = Int(format[numberRange]), values.indices.contains(index), let range = Range(match.range, in: result) else { continue }
             result.replaceSubrange(range, with: values[index])
         }

@@ -142,7 +142,10 @@ final class BetaTests: XCTestCase {
         do {
             _ = try await ArchiveCreator.create(output: output, inputs: [input], password: "", headers: false, volumeMB: 0, recovery: 0, options: options, executable: seven, runner: CLIRunner()) { a, b in diagnostics = a + b }
             XCTFail("Published an oversized archive")
-        } catch { print("DISK MATRIX: initialFree=\(free) refusal=\(error.localizedDescription) engine=\(diagnostics)") }
+        } catch {
+            XCTAssertEqual(error.localizedDescription, "Not enough disk space. The task stopped safely.")
+            print("DISK MATRIX: initialFree=\(free) refusal=\(error.localizedDescription) engine=\(diagnostics)")
+        }
         XCTAssertFalse(fm.fileExists(atPath: output.path))
         XCTAssertFalse(try fm.contentsOfDirectory(atPath: parent.path).contains { $0.hasPrefix(".ArchiveDesk-create-") || $0.hasSuffix(".partial") })
         XCTAssertEqual(try input.resourceValues(forKeys: [.fileSizeKey]).fileSize, 256 * 1024 * 1024)

@@ -5,6 +5,7 @@ import ArchiveCore
 #endif
 
 struct BatchQueueView: View {
+    var closeWindow: (() -> Void)? = nil
     @EnvironmentObject var model: Model
     @EnvironmentObject var language: AppLanguage
     @Environment(\.dismiss) var dismiss
@@ -22,8 +23,18 @@ struct BatchQueueView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 4) {
-                Label(language.text("Batch extraction queue"), systemImage: "tray.full").font(.title2.weight(.semibold))
-                Text(language.text("Each archive uses a same-name folder. Failures do not stop later tasks. Existing folders use the selected conflict policy. Add only the first volume of each split archive.")).font(.caption).foregroundStyle(.secondary)
+                if let finder = model.finderDestination, let first = model.queue.first {
+                    Label(language.text(finder == .here ? "Extract Here" : "Extract to Named Folder"), systemImage: "folder")
+                        .font(.title2.weight(.semibold))
+                    Text(language.text(finder == .here
+                        ? "Extract into {0}. Staging is enabled. Existing files will be skipped."
+                        : "Create a folder for each archive in {0}. Staging is enabled. Existing files will be skipped.",
+                        first.source.deletingLastPathComponent().path))
+                        .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                } else {
+                    Label(language.text("Batch extraction queue"), systemImage: "tray.full").font(.title2.weight(.semibold))
+                    Text(language.text("Each archive uses a same-name folder. Selected parts are grouped automatically. Missing volumes or failures do not stop other archives.")).font(.caption).foregroundStyle(.secondary)
+                }
             }
             List {
                 ForEach(Array(model.queue.enumerated()), id: \.element.id) { index, job in
@@ -38,7 +49,14 @@ struct BatchQueueView: View {
                                     .background(badgeColor(job.state).opacity(0.14), in: Capsule())
                                     .foregroundStyle(badgeColor(job.state))
                             }
-                            if !job.detail.isEmpty { Text(language.text(job.detail)).font(.caption).foregroundStyle(.secondary).textSelection(.enabled) }
+                            if !job.detail.isEmpty { Text(job.archiveError.map { language.message($0) } ?? language.text(job.detail)).font(.caption).foregroundStyle(.secondary).textSelection(.enabled) }
+                            if !job.diagnostics.isEmpty {
+                                DisclosureGroup(language.text("Diagnostics")) {
+                                    Text(verbatim: job.diagnostics)
+                                        .font(.caption.monospaced()).textSelection(.enabled)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }.font(.caption)
+                            }
                         }
                         Spacer()
                         if let destination = job.destination { Button(language.text("Show in Finder")) { NSWorkspace.shared.activateFileViewerSelecting([destination]) } }
@@ -52,10 +70,12 @@ struct BatchQueueView: View {
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(.separator.opacity(0.45)))
             VStack(alignment: .leading, spacing: 10) {
-                Picker(language.text("Existing files"), selection: $model.extractionPolicy) {
-                    ForEach(ExtractionPolicy.allCases, id: \.self) { Text(language.text($0.rawValue)).tag($0) }
-                }.disabled(model.queueRunning || !model.extractionUseStaging)
-                if !model.extractionUseStaging {
+                if model.finderDestination == nil {
+                    Picker(language.text("Existing files"), selection: $model.extractionPolicy) {
+                        ForEach(ExtractionPolicy.allCases, id: \.self) { Text(language.text($0.rawValue)).tag($0) }
+                    }.disabled(model.queueRunning || !model.extractionUseStaging)
+                }
+                if model.finderDestination == nil && !model.extractionUseStaging {
                     Text(language.text("Direct mode asks before replacing existing files and keeps originals as backups. Failed or cancelled tasks may leave incomplete files."))
                         .font(.caption).foregroundStyle(.secondary)
                 }
@@ -68,15 +88,29 @@ struct BatchQueueView: View {
             .background(.background.secondary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             if model.queueRunning {
                 VStack(alignment: .leading, spacing: 6) {
+                    BatchProgressSummary(counts: model.batchCounts)
                     Text(model.status).font(.caption).lineLimit(1)
                     if let progress = model.progress { ProgressView(value: progress) } else { ProgressView().progressViewStyle(.linear) }
                 }
             }
             HStack {
-                Button(language.text("Close")) { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(language.text("Close")) {
+                    if let closeWindow { closeWindow() } else { dismiss() }
+                }.keyboardShortcut(.cancelAction).disabled(closeWindow != nil && model.queueRunning)
                 Spacer()
-                if model.queueRunning { Button(language.text("Cancel entire queue")) { model.cancelCurrentTask() } }
-                else { Button(language.text("Start queue…")) { model.startBatch(secret: secret, encoding: encoding); secret = "" }.buttonStyle(.borderedProminent).disabled(model.queue.isEmpty) }
+                if model.queueRunning {
+                    TaskPauseButton()
+                    Button(language.text("Cancel entire queue")) { model.cancelCurrentTask() }.disabled(model.cancellingTask)
+                } else {
+                    if model.queue.contains(where: { $0.state == "failed" }) {
+                        Button(language.text("Retry failed…")) {
+                            model.startBatch(secret: secret, encoding: encoding, failedOnly: true)
+                            secret = ""
+                        }.disabled(model.busy)
+                    }
+                    Button(language.text(model.finderDestination.map { $0 == .here ? "Extract Here" : "Extract to Named Folder" } ?? "Start queue…")) { model.startBatch(secret: secret, encoding: encoding); secret = "" }
+                        .buttonStyle(.borderedProminent).disabled(model.busy || model.queue.isEmpty)
+                }
             }
         }.padding(22)
     }

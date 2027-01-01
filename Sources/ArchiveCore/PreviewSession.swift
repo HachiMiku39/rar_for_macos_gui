@@ -105,7 +105,7 @@ import CoreGraphics
                             Task { @MainActor in self?.fail("This media format or codec is not supported by the macOS player. Extract it to use another player.", requestID: id) }
                         }
                     }
-                    self.failedNotification = NotificationCenter.default.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main) { [weak self] _ in
+                    self.failedNotification = NotificationCenter.default.addObserver(forName: AVPlayerItem.failedToPlayToEndTimeNotification, object: item, queue: .main) { [weak self] _ in
                         Task { @MainActor in self?.fail("Playback stopped because the media could not be decoded. The archive itself was extracted successfully.", requestID: id) }
                     }
                 }

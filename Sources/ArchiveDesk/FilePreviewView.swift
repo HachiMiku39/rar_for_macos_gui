@@ -89,8 +89,8 @@ struct FilePreviewView: View {
                     } description: {
                         Text(language.text(session.message))
                     } actions: {
-                        Text(language.text("Close this window to extract the file, use Quick Look, or open a trusted copy in another app."))
-                            .font(.caption).foregroundStyle(.secondary)
+                        Button(language.text("Extract This File…")) { model.extractPreviewItem() }
+                            .disabled(model.busy)
                     }
                 case .ready: previewContent
                 case .closed: Color.clear

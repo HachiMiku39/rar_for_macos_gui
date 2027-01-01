@@ -180,4 +180,216 @@ final class EditingTests: XCTestCase {
         XCTAssertEqual(try ExtractionSafety.inspect(archive)?.st_nlink, 2)
         XCTAssertEqual(try Data(contentsOf: alias), Data("original".utf8))
     }
+
+    func testPublishNewArchiveMovesInodeAndRefusesExistingName() async throws {
+        let r = try root(); defer { try? fm.removeItem(at: r) }
+        let stage = try ExtractionStaging.create(in: r)
+        let source = stage.appendingPathComponent("archive.zip"), target = r.appendingPathComponent("archive.zip")
+        try Data("ready".utf8).write(to: source)
+        let original = try XCTUnwrap(ExtractionSafety.inspect(source))
+        let cancelled = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            try ExtractionSafety.publishNewArchive(source, to: target) { _, _ in XCTFail("Cancelled output committed") }
+        }
+        do { try await cancelled.value; XCTFail() } catch is CancellationError {}
+        XCTAssertFalse(fm.fileExists(atPath: target.path))
+        var completed = false
+        try ExtractionSafety.publishNewArchive(source, to: target) { done, total in
+            XCTAssertEqual(done, 5); XCTAssertEqual(total, done); completed = true
+        }
+        XCTAssertTrue(completed)
+        XCTAssertEqual(try ExtractionSafety.inspect(target)?.st_ino, original.st_ino)
+        XCTAssertFalse(fm.fileExists(atPath: source.path))
+        try Data("next".utf8).write(to: source)
+        XCTAssertThrowsError(try ExtractionSafety.publishNewArchive(source, to: target) { _, _ in XCTFail() })
+        XCTAssertEqual(try Data(contentsOf: target), Data("ready".utf8))
+        XCTAssertEqual(try Data(contentsOf: source), Data("next".utf8))
+    }
+
+    func testLargeSelectedExtractionAndFolderDeletion() async throws {
+        guard let seven = ProcessInfo.processInfo.environment["ARCHIVEDESK_TEST_7ZZ"] else { throw XCTSkip("7-Zip not configured") }
+        let r = try root(); defer { try? fm.removeItem(at: r) }
+        let archive = r.appendingPathComponent("large.zip"), images = r.appendingPathComponent("images")
+        let runner = CLIRunner(), log: (String, String) -> Void = { _, _ in }
+        try fm.createDirectory(at: images, withIntermediateDirectories: false)
+        // More than 1 MiB of path operands, even with only a single directory selected for deletion.
+        let prefix = String(repeating: "example-", count: 22)
+        let names = (0..<6000).map { prefix + String($0) + ".jpg" }
+        for name in names { try Data().write(to: images.appendingPathComponent(name)) }
+        try Data("keep".utf8).write(to: r.appendingPathComponent("readme"))
+        let made = try await runner.run(executable: seven, arguments: ["a", "-tzip", "-mx=0", "--", archive.path, "images", "readme"], directory: r, update: log)
+        XCTAssertEqual(made.status, 0)
+        let args = try ArchiveCommands.list(archive, password: "", using: .sevenZip)
+        let rows = try await runner.run(executable: seven, arguments: args, update: log).archiveEntries(backend: .sevenZip)
+        let stage = try ExtractionStaging.create(in: r)
+        let selection = names.map { "images/" + $0 }
+        XCTAssertGreaterThan(selection.reduce(0) { $0 + $1.utf8.count }, 1_048_576)
+        try await ExtractionStaging.extract(archive, entries: rows, stage: stage, destination: r, selected: selection,
+                                            engine: seven, password: "", encoding: .auto, runner: runner, update: log)
+        XCTAssertEqual(Set(try fm.contentsOfDirectory(atPath: stage.appendingPathComponent("images").path)), Set(names))
+        XCTAssertFalse(fm.fileExists(atPath: stage.appendingPathComponent("readme").path))
+        let before = try ArchiveEditor.digest(archive)
+        let backup = try await ArchiveEditor.apply(.delete(["images"]), archive: archive, sevenZip: seven, rar: "", runner: runner, update: log)
+        XCTAssertEqual(try ArchiveEditor.digest(backup), before)
+        let after = try await runner.run(executable: seven, arguments: args, update: log).archiveEntries(backend: .sevenZip)
+        XCTAssertEqual(after.map(\.path), ["readme"])
+    }
+
+    func testLargeCreationListsAndSelectiveDeletion() async throws {
+        guard let seven = ProcessInfo.processInfo.environment["ARCHIVEDESK_TEST_7ZZ"] else { throw XCTSkip("7-Zip not configured") }
+        let rar = ProcessInfo.processInfo.environment["ARCHIVEDESK_TEST_RAR"]
+        let r = try root(); defer { try? fm.removeItem(at: r) }
+        let source = r.appendingPathComponent("input")
+        try fm.createDirectory(at: source, withIntermediateDirectories: false)
+        let prefix = String(repeating: "docs-", count: 36)
+        let names = (0..<750).map { prefix + String($0) } + [" leading", "trailing ", "a \" b", "中文-日本語", "keep"]
+        let inputs = names.map { source.appendingPathComponent($0) }
+        for file in inputs { try Data("x".utf8).write(to: file) }
+        try Data().write(to: source.appendingPathComponent("unselected"))
+        let runner = CLIRunner(), log: (String, String) -> Void = { _, _ in }
+        for format in [CreationFormat.tar, .sevenZip, .zip, .rar] where format != .rar || rar != nil {
+            var options = CreationOptions(); options.format = format; options.level = 0
+            let target = r.appendingPathComponent("archive." + format.rawValue)
+            var stageInode: ino_t?
+            _ = try await ArchiveCreator.create(output: target, inputs: inputs, password: "", headers: false, volumeMB: 0,
+                recovery: 0, options: options, executable: format == .rar ? (rar ?? "") : seven, runner: runner,
+                phase: { phase, fraction in
+                    if phase == "Publishing files", fraction == nil,
+                       let dir = try? self.fm.contentsOfDirectory(at: r, includingPropertiesForKeys: nil).first(where: { $0.lastPathComponent.hasPrefix(".ArchiveDesk-create-") }) {
+                        stageInode = try? ExtractionSafety.inspect(dir.appendingPathComponent(target.lastPathComponent))?.st_ino
+                    }
+                }, update: log)
+            XCTAssertEqual(try ExtractionSafety.inspect(target)?.st_ino, try XCTUnwrap(stageInode))
+            let args = try ArchiveCommands.list(target, password: "", using: .sevenZip)
+            let rows = try await runner.run(executable: seven, arguments: args, update: log).archiveEntries(backend: .sevenZip)
+            XCTAssertEqual(Set(rows.map(\.path)), Set(names), format.rawValue)
+            if format.isTar { continue }
+            _ = try await ArchiveEditor.apply(.delete(Array(names.dropLast())), archive: target, sevenZip: seven, rar: rar ?? "", runner: runner, update: log)
+            let after = try await runner.run(executable: seven, arguments: args, update: log).archiveEntries(backend: .sevenZip)
+            XCTAssertEqual(after.map(\.path), ["keep"], format.rawValue)
+        }
+    }
+
+    func testSelectionMatchesVirtualParentsAndRejectsMissingItems() throws {
+        let entries = ["dir/nested/a", "dir/b", "directory/c"].map {
+            ArchiveEntry(path: $0, size: "10", modified: "", isDirectory: false, isLink: false)
+        }
+        let paths = try ArchiveSelection.paths(["dir/", "dir/nested/a", "dir/b"])
+        XCTAssertEqual(try ArchiveSelection.match(entries, selection: paths).map(\.path), ["dir/nested/a", "dir/b"])
+        XCTAssertThrowsError(try ArchiveSelection.match(entries, selection: ["dir", "missing"]))
+    }
+
+    func testCommentRefusesZIPAndPreservesOriginal() async throws {
+        guard let seven = ProcessInfo.processInfo.environment["ARCHIVEDESK_TEST_7ZZ"] else { throw XCTSkip("7-Zip not configured") }
+        let r = try root(); defer { try? fm.removeItem(at: r) }
+        let archive = r.appendingPathComponent("normal.zip"), source = r.appendingPathComponent("note.txt")
+        let runner = CLIRunner(), log: (String, String) -> Void = { _, _ in }
+        try Data("note".utf8).write(to: source)
+        let created = try await runner.run(executable: seven, arguments: ["a", "-tzip", "--", archive.path, source.lastPathComponent], directory: r, update: log)
+        XCTAssertEqual(created.status, 0)
+        let original = try ArchiveEditor.digest(archive)
+        do {
+            _ = try await ArchiveEditor.apply(.comment("not a RAR"), archive: archive, sevenZip: seven, rar: "", runner: runner, update: log)
+            XCTFail("Allowed RAR comment command on ZIP")
+        } catch ArchiveError.invalid(let message) { XCTAssertEqual(message, "Archive comments require a RAR archive.") }
+        XCTAssertEqual(try ArchiveEditor.digest(archive), original)
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: r.path).count, 2)
+    }
+
+    func testRealRARRepairRecoversDamagedDataAndKeepsBothOriginalAndExistingOutput() async throws {
+        guard let rar = ProcessInfo.processInfo.environment["ARCHIVEDESK_TEST_RAR"] else { throw XCTSkip("RAR not configured") }
+        let r = try root(); defer { try? fm.removeItem(at: r) }
+        let source = r.appendingPathComponent("data.bin"), archive = r.appendingPathComponent("sample.rar")
+        let output = r.appendingPathComponent("repaired")
+        try fm.createDirectory(at: output, withIntermediateDirectories: false)
+        try Data(repeating: 0x54, count: 512 * 1024).write(to: source)
+        let runner = CLIRunner(), log: (String, String) -> Void = { _, _ in }
+        var options = CreationOptions(); options.level = 0
+        _ = try await ArchiveCreator.create(output: archive, inputs: [source], password: "", headers: false, volumeMB: 0,
+                                            recovery: 5, options: options, executable: rar, runner: runner, update: log)
+        let pristine = try ArchiveEditor.digest(archive)
+        let file = try FileHandle(forWritingTo: archive)
+        try file.seek(toOffset: 2048)
+        try file.write(contentsOf: Data("damaged".utf8)); try file.close()
+        let damaged = try ArchiveEditor.digest(archive)
+        XCTAssertNotEqual(pristine, damaged)
+        let test = try await runner.run(executable: rar, arguments: ArchiveCommands.test(archive, password: "", using: .rar), update: log)
+        XCTAssertNotEqual(test.status, 0)
+        let repaired = try await RARUtilities.repair(archive, into: output, executable: rar, password: "", runner: runner, update: log)
+        XCTAssertEqual(try ArchiveEditor.digest(archive), damaged)
+        XCTAssertEqual(try ArchiveEditor.digest(repaired), pristine)
+        try Data("existing".utf8).write(to: repaired)
+        do {
+            _ = try await RARUtilities.repair(archive, into: output, executable: rar, password: "", runner: runner, update: log)
+            XCTFail("Repair replaced an existing file")
+        } catch let error as POSIXError { XCTAssertEqual(error.code, .EEXIST) }
+        XCTAssertEqual(try Data(contentsOf: repaired), Data("existing".utf8))
+        XCTAssertEqual(try ArchiveEditor.digest(archive), damaged)
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: output.path), [repaired.lastPathComponent])
+    }
+
+    func testRARCommentRoundTripAndBackups() async throws {
+        guard let seven = ProcessInfo.processInfo.environment["ARCHIVEDESK_TEST_7ZZ"],
+              let rar = ProcessInfo.processInfo.environment["ARCHIVEDESK_TEST_RAR"] else { throw XCTSkip("Engines not configured") }
+        let r = try root(); defer { try? fm.removeItem(at: r) }
+        let archive = r.appendingPathComponent("memo.rar"), source = r.appendingPathComponent("data.txt")
+        let runner = CLIRunner(), log: (String, String) -> Void = { _, _ in }
+        try Data("keep this".utf8).write(to: source)
+        _ = try await ArchiveCreator.create(output: archive, inputs: [source], password: "", headers: false, volumeMB: 0,
+                                            recovery: 0, options: CreationOptions(), executable: rar, runner: runner, update: log)
+        let initial = try await RARUtilities.comment(archive, executable: rar, runner: runner, update: log)
+        XCTAssertEqual(initial, "")
+        for text in ["共享归档 📦\n日本語", "Updated comment", ""] {
+            let original = try ArchiveEditor.digest(archive)
+            let backup = try await ArchiveEditor.apply(.comment(text), archive: archive, sevenZip: seven, rar: rar, runner: runner, update: log)
+            XCTAssertEqual(try ArchiveEditor.digest(backup), original)
+            let read = try await RARUtilities.comment(archive, executable: rar, runner: runner, update: log)
+            XCTAssertEqual(read.replacingOccurrences(of: "\r\n", with: "\n"), text)
+        }
+        let original = try ArchiveEditor.digest(archive)
+        do {
+            _ = try await ArchiveEditor.apply(.comment(String(repeating: "x", count: 65536)), archive: archive, sevenZip: seven, rar: rar, runner: runner, update: log)
+            XCTFail("Saved an oversized comment")
+        } catch ArchiveError.invalid(let message) { XCTAssertEqual(message, "Invalid RAR comment.") }
+        XCTAssertEqual(try ArchiveEditor.digest(archive), original)
+    }
+
+    func testOperandListRemovedWhenCancelled() async throws {
+        let paths = (0..<1000).map { "./" + String(repeating: "long", count: 45) + String($0) }
+        var listURL: URL?
+        do {
+            _ = try await ArchivePathLists.run(["a", "-tzip", "--", "out.zip"] + paths, operandCount: paths.count, format: .zip) { command in
+                let flag = try XCTUnwrap(command.first { $0.hasPrefix("-i@") })
+                let list = URL(fileURLWithPath: String(flag.dropFirst(3)))
+                listURL = list
+                XCTAssertTrue(self.fm.fileExists(atPath: list.path))
+                throw CancellationError()
+            }
+            XCTFail("Expected cancellation")
+        } catch is CancellationError {}
+        let list = try XCTUnwrap(listURL)
+        XCTAssertFalse(fm.fileExists(atPath: list.deletingLastPathComponent().path))
+    }
+
+    func testStagedLiteralSelectionWithZIPAndEncodingAdapter() async throws {
+        guard let seven = ProcessInfo.processInfo.environment["ARCHIVEDESK_TEST_7ZZ"] else { throw XCTSkip("7-Zip not configured") }
+        let r = try root(); defer { try? fm.removeItem(at: r) }
+        let source = r.appendingPathComponent("src"), archive = r.appendingPathComponent("literal.zip")
+        try fm.createDirectory(at: source, withIntermediateDirectories: false)
+        let names = ["@items", " a ? *.txt ", " quote \"literal\" ", "skip.txt"]
+        for name in names { try Data(name.utf8).write(to: source.appendingPathComponent(name)) }
+        let runner = CLIRunner(), log: (String, String) -> Void = { _, _ in }
+        let made = try await runner.run(executable: seven, arguments: ["a", "-tzip", "--", archive.path, "."], directory: source, update: log)
+        XCTAssertEqual(made.status, 0)
+        for encoding in [ZIPNameEncoding.auto, .gb18030] {
+            if encoding != .auto && ProcessInfo.processInfo.environment["ARCHIVEDESK_TEST_ZIP_HELPER"] == nil { continue }
+            let stage = try ExtractionStaging.create(in: r)
+            let args = try ArchiveCommands.list(archive, password: "", using: .sevenZip, encoding: encoding)
+            let rows = try await runner.run(executable: seven, arguments: args, update: log).archiveEntries(backend: .sevenZip)
+            let selection = Array(names.dropLast())
+            try await ExtractionStaging.extract(archive, entries: rows, stage: stage, destination: r, selected: selection,
+                                                engine: seven, password: "", encoding: encoding, runner: runner, update: log)
+            XCTAssertEqual(Set(try fm.contentsOfDirectory(atPath: stage.path)), Set(selection))
+        }
+    }
 }

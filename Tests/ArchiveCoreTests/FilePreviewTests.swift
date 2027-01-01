@@ -6,6 +6,71 @@ import Darwin
 @testable import ArchiveCore
 
 final class FilePreviewTests: XCTestCase {
+    func testPreviewListingReusesOnlyUnchangedValidatedSnapshot() async throws {
+        let directory = try root(), source = directory.appendingPathComponent("sample.zip")
+        try Data("version 1".utf8).write(to: source)
+        let row = ArchiveEntry(path: "folder/notes.txt", size: "200", modified: "", isDirectory: false, isLink: false)
+        let listing = PreviewListing(entries: [row], source: source)
+        let first = try await listing.validate(), repeated = try await listing.validate()
+        XCTAssertTrue(first); XCTAssertFalse(repeated)
+        try Data("version 2".utf8).write(to: source, options: .atomic)
+        do { try await listing.validate(); XCTFail("Replaced archive should require a reload") }
+        catch { XCTAssertEqual(error.localizedDescription, "The archive changed. Reload it before exporting.") }
+        let duplicate = PreviewListing(entries: [row, row], source: source)
+        for _ in 0..<2 {
+            do { try await duplicate.validate(); XCTFail("Do not cache failed validations") }
+            catch { XCTAssertTrue(error.localizedDescription.contains("collision")) }
+        }
+    }
+    func testFolderExportBudgetAndMissingSelection() async throws {
+        let directory = try root(), source = directory.appendingPathComponent("sample.zip")
+        try Data().write(to: source)
+        let rows = ["a.txt", "b.txt"].map { ArchiveEntry(path: $0, size: "300000000", modified: "", isDirectory: false, isLink: false) }
+        let listing = PreviewListing(entries: rows, source: source)
+        for paths in [["a.txt", "b.txt"], ["missing.txt"], []] {
+            let folder = SingleFileExporter.Folder(selected: Set(paths), base: "", name: "Demo")
+            do {
+                _ = try await folder.export(listing: listing, root: directory, engine: "", password: "", encoding: .auto, runner: CLIRunner()) { _, _ in }
+                XCTFail("Expected refusal before launching the engine")
+            } catch let error as ArchiveError {
+                XCTAssertTrue(error.localizedDescription.contains(paths.count == 2 ? "512 MiB" : paths.isEmpty ? "Unsafe" : "No matching"))
+            }
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), ["sample.zip"])
+    }
+    func testFinderExportSingleFolderAndMultipleSelectedEntries() async throws {
+        guard let engine = ProcessInfo.processInfo.environment["ARCHIVEDESK_TEST_7ZZ"] else { throw XCTSkip("Set ARCHIVEDESK_TEST_7ZZ.") }
+        let directory = try root(), source = directory.appendingPathComponent("example.zip")
+        let input = directory.appendingPathComponent("Photos")
+        let fm = FileManager.default
+        for path in ["春", "秋", "Empty"] {
+            let sub = input.appendingPathComponent(path)
+            try fm.createDirectory(at: sub, withIntermediateDirectories: true)
+            if path != "Empty" { try Data(path.utf8).write(to: sub.appendingPathComponent("note.txt")) }
+        }
+        var options = CreationOptions(); options.format = .zip
+        _ = try await ArchiveCreator.create(output: source, inputs: [input], password: "", headers: false, volumeMB: 0,
+            recovery: 0, options: options, executable: engine, runner: CLIRunner()) { _, _ in }
+        let result = try await CLIRunner().run(executable: engine, arguments: ArchiveCommands.list(source, password: "", using: .sevenZip)) { _, _ in }
+        let entries = result.archiveEntries(backend: .sevenZip)
+        let listing = PreviewListing(entries: entries, source: source)
+        for (base, selection, name, includeEmpty) in [
+            ("Photos", ["Photos"], "Photos", true),
+            ("Photos", ["Photos/春", "Photos/秋/note.txt"], "example", false),
+            ("", ["Photos/春/note.txt", "Photos/秋/note.txt"], "Other", false)
+        ] {
+            let stage = try self.root()
+            let folder = SingleFileExporter.Folder(selected: Set(selection), base: base, name: name)
+            let target = try await folder.export(listing: listing, root: stage, engine: engine, password: "", encoding: .auto, runner: CLIRunner()) { _, _ in }
+            XCTAssertEqual(try fm.contentsOfDirectory(atPath: stage.path), [name])
+            let parent = base.isEmpty ? target.appendingPathComponent("Photos") : target
+            for path in ["春", "秋"] {
+                XCTAssertEqual(try Data(contentsOf: parent.appendingPathComponent(path + "/note.txt")), Data(path.utf8))
+            }
+            XCTAssertEqual(fm.fileExists(atPath: parent.appendingPathComponent("Empty").path), includeEmpty)
+        }
+    }
+
     func testEncryptedEntryListingPreservesPerFileFlag() {
         let listing = "Path = folder/secret.txt\nSize = 3\nEncrypted = +\n\nPath = folder/plain.txt\nSize = 5\nEncrypted = -\n\nPath = folder/\nFolder = +\n"
         let rows = ArchiveCommands.parse(listing, backend: .sevenZip)
