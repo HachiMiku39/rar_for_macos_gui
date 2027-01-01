@@ -12,7 +12,7 @@ concurrency:
 jobs:
   release:
     # Only the beta 9 recovery build uses Intel. Both outputs remain Universal.
-    runs-on: ${{ github.event.head_commit.message == 'CI: build beta 9 on a macOS 26 Intel runner after arm64 queue timeouts' && 'macos-26-intel' || 'macos-26' }}
+    runs-on: ${{ startsWith(github.event.head_commit.message, '[beta9-intel]') && 'macos-26-intel' || 'macos-26' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
